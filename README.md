@@ -1,3 +1,19 @@
+---
+
+## 📸 Project Screenshots
+
+### Main Dashboard
+<img src="f1-dashboard.png" width="100%" alt="F1 Pitwall Dashboard">
+
+### Track Analysis
+<img src="f1-track-analysis.png" width="100%" alt="F1 Track Analysis">
+
+### Pit Stop Strategy Recommendation
+<img src="f1-strategy-recommendation.png" width="100%" alt="Pit Stop Strategy Recommendation">
+
+### Strategy Comparison and Analysis
+<img src="f1-strategy-details.png" width="100%" alt="Strategy Comparison">
+
 ## Installation and startup
 
 Python 3.11 or newer is required for the pinned scikit-learn version used by the included fitted artifacts. From the project root:
