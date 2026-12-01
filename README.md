@@ -1,3 +1,22 @@
+
+# F1 Pit Stop Strategy System
+
+A Flask application for exploring Formula 1 tyre and pit-stop strategies. It combines the project's real historical lap data, circuit-level tyre profiles, pit-transition history, available weather, and its leak-aware Random Forest models. SQLite is the application database. The browser interface is served by Flask templates and plain JavaScript; Streamlit is not used.
+
+The application is strategy support, not a race-control simulator. Its recommendation is an estimate, and confidence is a data-support score rather than a win probability.
+
+## What the project includes
+
+- Real FastF1 race-lap observations from the supplied 2019–2026 snapshot, plus targeted historical lap times and pit stops for circuits that need older race history. Older-source rows are kept in circuit-analysis tables, separate from model training and driver history. Completed-race driver lists come from observed event laps. Upcoming schedule entries contain metadata only and never imply event entrants. The captured 2026 season is partial.
+- Historical event, driver, team, circuit, lap, tyre, pit-transition, weather, data-quality and prediction-weather-snapshot tables in SQLite.
+- The preserved Random Forest lap-time regressor, next-tyre classifier, tyre degradation analysis and physically constrained strategy simulator.
+- A pre-race prediction flow that excludes the selected event and all rows on or after its conservative UTC event-date cutoff from model training.
+- Historical track context, pit-lap patterns, compound performance, current weather and event-date forecast when Open-Meteo can provide them.
+- A race-weekend dashboard that automatically selects the current or next scheduled event and lets users choose any current/upcoming event in any imported season. Track analysis loads before driver selection; the separate historical workflow remains for backtesting.
+- Local circuit SVGs for supported circuits, a driver card with source-backed racing number/team details, six-race circuit coverage, compound pace/degradation, pit-window distributions and historical strategy sequences.
+- Offline-built, cutoff-safe event bundles containing fitted models and circuit/tyre/strategy summaries; live predictions use only the selected driver's prior laps plus that bundle. Repeat predictions and compatible aggregates are cached.
+- Data import/update, model training, weather refresh and backtest commands.
+
 ---
 
 ## 📸 Project Screenshots
@@ -32,23 +51,6 @@ Open `http://127.0.0.1:5000`. The app initializes the schema and performs the lo
 On app startup, a background sync refreshes the current local calendar year and the next published calendar, then checks recently completed schedule entries for missing **Race** session laps. It imports only those race sessions, updates SQLite and the precomputed cutoff fingerprints, and rebuilds bundles only for future event cutoffs that can include the new race. It does not request practice or qualifying sessions, create future driver entries, or block Flask from starting if an upstream source is unavailable. Set `F1_STARTUP_SYNC=0` to disable this background update.
 
 The season selector includes every calendar season present in SQLite. The dashboard keeps the in-progress season primary while a later official calendar is selectable as a **PRE-SEASON** preview. Once the final scheduled race date passes in the configured `F1_APP_TIMEZONE`, focus advances to the next published season. Calendar rows without laps are labeled as calendar data; they do not count as race observations.
-# F1 Pit Stop Strategy System
-
-A Flask application for exploring Formula 1 tyre and pit-stop strategies. It combines the project's real historical lap data, circuit-level tyre profiles, pit-transition history, available weather, and its leak-aware Random Forest models. SQLite is the application database. The browser interface is served by Flask templates and plain JavaScript; Streamlit is not used.
-
-The application is strategy support, not a race-control simulator. Its recommendation is an estimate, and confidence is a data-support score rather than a win probability.
-
-## What the project includes
-
-- Real FastF1 race-lap observations from the supplied 2019–2026 snapshot, plus targeted historical lap times and pit stops for circuits that need older race history. Older-source rows are kept in circuit-analysis tables, separate from model training and driver history. Completed-race driver lists come from observed event laps. Upcoming schedule entries contain metadata only and never imply event entrants. The captured 2026 season is partial.
-- Historical event, driver, team, circuit, lap, tyre, pit-transition, weather, data-quality and prediction-weather-snapshot tables in SQLite.
-- The preserved Random Forest lap-time regressor, next-tyre classifier, tyre degradation analysis and physically constrained strategy simulator.
-- A pre-race prediction flow that excludes the selected event and all rows on or after its conservative UTC event-date cutoff from model training.
-- Historical track context, pit-lap patterns, compound performance, current weather and event-date forecast when Open-Meteo can provide them.
-- A race-weekend dashboard that automatically selects the current or next scheduled event and lets users choose any current/upcoming event in any imported season. Track analysis loads before driver selection; the separate historical workflow remains for backtesting.
-- Local circuit SVGs for supported circuits, a driver card with source-backed racing number/team details, six-race circuit coverage, compound pace/degradation, pit-window distributions and historical strategy sequences.
-- Offline-built, cutoff-safe event bundles containing fitted models and circuit/tyre/strategy summaries; live predictions use only the selected driver's prior laps plus that bundle. Repeat predictions and compatible aggregates are cached.
-- Data import/update, model training, weather refresh and backtest commands.
 
 ## Architecture
 
