@@ -12,11 +12,13 @@ from config import CALENDAR_UPDATES_PATH
 from jolpica_f1 import JolpicaF1Client, circuit_fields, race_date
 from services.data_service import sync_calendar_metadata
 from services.database import initialize_schema
+from services.ingestion.ledger import finish_ingestion, start_ingestion
 
 
 CALENDAR_COLUMNS = [
     "Season", "Round", "Race", "OfficialEventName", "Circuit", "Country", "Location",
-    "EventDate", "RaceLaps", "RaceStartTimeUTC", "SourceURL", "CalendarSource",
+    "EventDate", "RaceLaps", "RaceLapsSource", "RaceLapsSampleSize", "RaceLapsConfidence",
+    "RaceLapsUncertainty", "RaceStartTimeUTC", "SourceURL", "CalendarSource",
 ]
 
 
@@ -40,7 +42,10 @@ def _jolpica_rows(year: int, client: JolpicaF1Client) -> list[dict[str, Any]]:
         output.append({
             "Season": season, "Round": round_number, "Race": name,
             "OfficialEventName": name, "Circuit": circuit, "Country": country or "Unknown",
-            "Location": location or circuit, "EventDate": day.isoformat(), "RaceLaps": None,
+            "Location": location or circuit, "EventDate": day.isoformat(),
+            "RaceLaps": race.get("raceLaps") or race.get("laps"),
+            "RaceLapsSource": race.get("raceLapsSource"),
+            "RaceLapsSampleSize": None, "RaceLapsConfidence": None, "RaceLapsUncertainty": None,
             "RaceStartTimeUTC": start_utc, "SourceURL": race.get("url"),
             "CalendarSource": "Jolpica F1 race calendar",
         })
@@ -92,13 +97,36 @@ def _fastf1_rows(year: int) -> list[dict[str, Any]]:
             "Circuit": str(event.get("Location") or "Unknown").strip(),
             "Country": str(event.get("Country") or "Unknown").strip(),
             "Location": str(event.get("Location") or "Unknown").strip(),
-            "EventDate": event_day, "RaceLaps": None, "RaceStartTimeUTC": race_start,
+            "EventDate": event_day, "RaceLaps": event.get("RaceLaps"),
+            "RaceLapsSource": event.get("RaceLapsSource"), "RaceLapsSampleSize": None,
+            "RaceLapsConfidence": None, "RaceLapsUncertainty": None, "RaceStartTimeUTC": race_start,
             "SourceURL": None, "CalendarSource": "FastF1 event schedule",
         })
     return output
 
 
 def update_calendar(seasons: list[int], *, client: JolpicaF1Client | None = None) -> dict[str, Any]:
+    """Run a source-backed calendar refresh and record its outcome."""
+    api = client or JolpicaF1Client()
+    run_id = start_ingestion("Jolpica F1 / FastF1", "calendar")
+    try:
+        result = _update_calendar(seasons, client=api)
+    except Exception as error:
+        finish_ingestion(run_id, status="FAILED", error=error)
+        raise
+    status = "SUCCEEDED" if result.get("refreshed_seasons") else "PARTIAL"
+    finish_ingestion(
+        run_id, status=status,
+        records_retrieved=int(result.get("source_rows_fetched", 0)),
+        records_inserted=int(result.get("upcoming_events_added_to_database", 0)),
+        records_updated=max(0, int(result.get("calendar_rows_saved", 0)) - int(result.get("upcoming_events_added_to_database", 0))),
+        retry_count=int(getattr(api, "retry_count", 0)),
+    )
+    result["ingestion_run_id"] = run_id
+    return result
+
+
+def _update_calendar(seasons: list[int], *, client: JolpicaF1Client | None = None) -> dict[str, Any]:
     """Merge current upstream schedule metadata and make future seasons selectable."""
     api = client or JolpicaF1Client()
     existing = pd.DataFrame(columns=CALENDAR_COLUMNS)
@@ -138,6 +166,7 @@ def update_calendar(seasons: list[int], *, client: JolpicaF1Client | None = None
     return {
         "requested_seasons": sorted({int(value) for value in seasons}),
         "source_rows_fetched": sum(len(rows) for rows in fetched_by_year.values()),
+        "refreshed_seasons": refreshed_seasons,
         "calendar_rows_saved": len(merged_calendar),
         "upcoming_events_added_to_database": inserted,
         "calendar_path": str(CALENDAR_UPDATES_PATH),

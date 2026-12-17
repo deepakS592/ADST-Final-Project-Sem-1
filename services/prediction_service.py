@@ -20,11 +20,12 @@ from services.data_service import (
     classify_event_status,
     driver_options_for_event,
     historical_summary,
+    race_distance_context,
     tyre_degradation_for_circuit,
     tyre_performance_for_circuit,
 )
 from services.database import (
-    connect, driver_laps_frame, event_driver, get_event, prediction_data_version, laps_frame,
+    connect, driver_laps_frame, team_laps_frame, event_driver, get_event, prediction_data_version, laps_frame,
 )
 from services.weather_service import cached_weather, historical_weather, historical_weather_for_circuit, live_weather, store_weather
 from config import EVENT_TYRE_NOMINATIONS_PATH, TYRE_ALLOCATIONS_PATH
@@ -44,6 +45,15 @@ _CACHE_GENERATION = 0
 
 class PredictionArtifactUnavailable(RuntimeError):
     """The requested event needs an offline cutoff-safe artifact refresh."""
+
+
+class PredictionValidationError(ValueError):
+    """A client input failed a named prediction preflight check."""
+
+    def __init__(self, code: str, message: str, details: dict | None = None):
+        super().__init__(message)
+        self.code = code
+        self.details = details or {}
 
 
 @lru_cache(maxsize=96)
@@ -134,6 +144,7 @@ def predict_strategy(
     refresh_weather: bool = False,
     output_dir=None,
     weather_package_override: dict[str, Any] | None = None,
+    driver_selection: str = "confirmed",
 ) -> dict[str, Any]:
     """Predict from offline artifacts and selected-driver history; never trains models."""
     started = perf_counter()
@@ -141,24 +152,44 @@ def predict_strategy(
     database_started = perf_counter()
     event = get_event(event_id)
     if not event:
-        raise ValueError("The selected race is not available in the local SQLite database.")
+        raise PredictionValidationError("EVENT_NOT_FOUND", "The selected race is not available in the local SQLite database.")
     driver_code = str(driver or "").strip().upper()
     if not driver_code:
-        raise ValueError("Select a valid driver before requesting a prediction.")
+        raise PredictionValidationError("DRIVER_REQUIRED", "Select a valid driver before requesting a prediction.")
     event_status = classify_event_status(event, app_today())
-    driver_context = "observed participant"
+    distance_context = race_distance_context(event)
+    if not distance_context["race_distance"]:
+        raise PredictionValidationError("RACE_DISTANCE_UNAVAILABLE", "Race distance is unavailable for this event.", distance_context)
+    driver_context = "observed event participant"
     participant = event_driver(event_id, driver_code)
+    roster_driver = None
+    selection_type = str(driver_selection).casefold()
     if participant is None:
-        if event_status not in {"UPCOMING", "CURRENT"}:
-            raise ValueError("That driver did not participate in the selected race according to the loaded data.")
-        options = driver_options_for_event(event_id)
-        if driver_code not in {row["driver_code"] for row in options["drivers"]}:
-            raise ValueError("Choose a driver with historical laps before this race date.")
-        driver_context = "historical driver candidate; entry is not confirmed"
+        options = driver_options_for_event(event_id, include_historical_candidates=False)
+        if selection_type != "season_roster" or options.get("selection_type") != "season_roster":
+            raise PredictionValidationError(
+                "DRIVER_NOT_CONFIRMED",
+                "Choose an observed event participant or a source-backed season lineup entry. Exploratory profiles are disabled.",
+            )
+        roster_driver = next(
+            (row for row in options.get("drivers", [])
+             if str(row.get("driver_code", "")).strip().upper() == driver_code), None,
+        )
+        if roster_driver is None:
+            raise PredictionValidationError("DRIVER_NOT_ELIGIBLE", "Choose a driver from the available season lineup.")
+        if not roster_driver.get("prediction_eligible", False):
+            raise PredictionValidationError(
+                "DRIVER_HISTORY_UNAVAILABLE",
+                roster_driver.get("prediction_eligibility_reason")
+                or "No driver or same-team historical Formula 1 lap data is available before the event cutoff.",
+                {"driver_code": driver_code, "season": int(event["season"])},
+            )
+        driver_context = str(roster_driver.get("entry_status") or
+                             f"confirmed {int(event['season'])} season lineup; event entry not separately confirmed")
 
     event_date = str(event.get("event_date") or "")[:10]
     if not event_date or event_date == "None":
-        raise ValueError("The selected race does not have a usable event date for a pre-race cutoff.")
+        raise PredictionValidationError("EVENT_DATE_UNAVAILABLE", "The selected race does not have a usable event date for a pre-race cutoff.")
     # Date-only lap rows are conservatively excluded for the full local day of a current weekend.
     analysis_time = datetime.now(timezone.utc)
     if event_status == "CURRENT":
@@ -169,8 +200,23 @@ def predict_strategy(
         cutoff_source = "conservative midnight UTC event-date cutoff"
     data_version = _data_version(cutoff)
     driver_history = driver_laps_frame(driver_code, before=cutoff)
+    history_source = "driver_history"
     if driver_history.empty:
-        raise ValueError(f"{driver_code} has no historical laps available before the selected race cutoff.")
+        team = str((participant or {}).get("team") or (roster_driver or {}).get("team") or "").strip()
+        proxy_history = team_laps_frame(team, before=cutoff) if team else pd.DataFrame()
+        if proxy_history.empty:
+            raise PredictionValidationError(
+                "DRIVER_HISTORY_UNAVAILABLE",
+                f"No personal or same-team historical laps are available for {driver_code} before this race.",
+                {"driver_code": driver_code, "team": team or None, "cutoff": cutoff},
+            )
+        driver_history = proxy_history.copy()
+        if "Driver" in driver_history.columns:
+            driver_history["Driver"] = driver_code
+        if "Team" in driver_history.columns:
+            driver_history["Team"] = team
+        history_source = "same_team_rookie_proxy"
+        driver_context = f"{driver_context}; same-team historical proxy used (reduced confidence)"
     database_load_ms = (perf_counter() - database_started) * 1000.0
 
     weather_started = perf_counter()
@@ -187,11 +233,36 @@ def predict_strategy(
             "source": "disabled",
         }
     weather_ms = (perf_counter() - weather_started) * 1000.0
+    circuit = str(event.get("circuit") or "Unknown")
+    historical_weather_context = historical_weather_for_circuit(circuit, before=cutoff[:10])
+    forecast_context = weather_package.setdefault("forecast", {"available": False, "hourly": []})
+    if not forecast_context.get("available") and historical_weather_context.get("available"):
+        observations = max(1, int(historical_weather_context.get("observation_count") or 0))
+        wet_hours = max(0, int(historical_weather_context.get("wet_hours") or 0))
+        forecast_context.update({
+            "available": False,
+            "historical_fallback_available": True,
+            "historical_wet_fraction": min(1.0, wet_hours / observations),
+            "historical_temperature_c": historical_weather_context.get("mean_temperature_c"),
+            "source": "historical circuit weather prior (Open-Meteo archive)",
+            "reason": "No event-date forecast is available yet; historical weather at this circuit is used as a planning prior.",
+        })
     weather_key = _forecast_fingerprint(weather_package)
-    cache_key = "|".join((str(event_id), driver_code, cutoff, data_version, _event_tyre_register_version(), weather_key, str(_CACHE_GENERATION)))
+    cache_key = "|".join((str(event_id), driver_code, str(driver_selection), cutoff, data_version, _event_tyre_register_version(), weather_key, str(_CACHE_GENERATION)))
     if not refresh_weather:
         cached = _cached_prediction(cache_key)
         if cached is not None:
+            cached["race_distance"] = distance_context
+            cached["event"] = {**event, **distance_context, "race_laps": int(distance_context["race_distance"]),
+                                "event_status": event_status}
+            forecast = weather_package.get("forecast", {}) or {}
+            cached["weather_context"] = {
+                "source": forecast.get("source") or weather_package.get("source") or "unknown",
+                "forecast_available": bool(forecast.get("available")),
+                "historical_fallback_used": bool(forecast.get("historical_fallback_available")),
+                "forecast_horizon_days": forecast.get("lead_days", forecast.get("forecast_horizon_days")),
+                "dry_baseline_assumption_applied": not bool(forecast.get("available")) and not bool(forecast.get("historical_fallback_available")),
+            }
             if isinstance(cached.get("result"), dict):
                 cached["result"]["weather"] = weather_package
                 cached["result"]["analysis_timestamp_utc"] = analysis_time.isoformat()
@@ -210,9 +281,7 @@ def predict_strategy(
             }
             return cached
 
-    target_distance = pd.to_numeric(pd.Series([event.get("race_laps")]), errors="coerce").iloc[0]
-    if pd.isna(target_distance) or target_distance <= 0:
-        raise ValueError("Race distance is unavailable for this event.")
+    target_distance = int(distance_context["race_distance"])
     event_info = {
         "Season": int(event["season"]),
         "event_id": str(event_id),
@@ -224,7 +293,11 @@ def predict_strategy(
         "Location": event.get("location") or event.get("circuit") or "Unknown",
         "EventDate": event_date,
         "RaceLaps": int(target_distance),
-        "RaceLapsSource": "event metadata; used only as known race distance",
+        "RaceLapsSource": distance_context["race_distance_source"],
+        "RaceLapsStatus": distance_context["race_distance_status"],
+        "RaceLapsSampleSize": distance_context["race_distance_sample_size"],
+        "RaceLapsConfidence": distance_context["race_distance_confidence"],
+        "RaceLapsUncertainty": distance_context["race_distance_uncertainty"],
         "CutoffTimeUTC": cutoff,
         "DataCutoffTimeUTC": cutoff,
         "AnalysisTimestampUTC": analysis_time.isoformat(),
@@ -256,6 +329,15 @@ def predict_strategy(
             f"Run: python scripts/train_model.py --asof-event {event_id}"
         )
 
+    from services.model_registry import find_registered_artifact
+    artifact_path = __import__("pre_race_analysis")._prediction_bundle_path(event_id, cutoff, data_version)
+    from train_models import LAP_CATEGORICAL, LAP_NUMERIC, PIT_CATEGORICAL, PIT_NUMERIC
+    expected_schema = ([f"lap:{name}" for name in LAP_CATEGORICAL + LAP_NUMERIC]
+                       + [f"pit:{name}" for name in PIT_CATEGORICAL + PIT_NUMERIC])
+    registered_model = (find_registered_artifact(
+        artifact_path, data_fingerprint=artifact.get("fingerprint"), feature_schema=expected_schema,
+    ) if Path(artifact_path).is_file() else None)
+
     strategy_started = perf_counter()
     result_package = run_pre_race_analysis(
         event_info,
@@ -273,16 +355,25 @@ def predict_strategy(
     result["analysis_timestamp_utc"] = analysis_time.isoformat()
     result["training_cutoff_time_utc"] = cutoff
     result["weather"] = weather_package
+    if registered_model:
+        result["model_id"] = registered_model["model_id"]
+        result["model_version"] = registered_model["version"]
+    forecast = weather_package.get("forecast", {}) or {}
+    forecast_weather_context = {
+        "source": forecast.get("source") or weather_package.get("source") or "unknown",
+        "forecast_available": bool(forecast.get("available")),
+        "historical_fallback_used": bool(forecast.get("historical_fallback_available")),
+        "forecast_horizon_days": forecast.get("lead_days", forecast.get("forecast_horizon_days")),
+        "dry_baseline_assumption_applied": not bool(forecast.get("available")) and not bool(forecast.get("historical_fallback_available")),
+    }
     if fetch_weather or weather_package_override is not None:
         store_weather(event_id, weather_package)
     context_started = perf_counter()
-    circuit = str(event.get("circuit") or "Unknown")
     before = cutoff[:10]
     historical_track = _cached_history_summary(circuit, before, data_version, str(event_id))
     tyre_profile = _cached_tyre_profile(circuit, before, data_version, str(event_id))
     degradation_curve = _cached_degradation_curve(circuit, before, data_version, str(event_id))
     event_weather = historical_weather(event_id)
-    weather_context = historical_weather_for_circuit(circuit, before=before)
     database_load_ms += (perf_counter() - context_started) * 1000.0
     strategy_timings = result.get("prediction_timings", {})
     expected_strategy = result.get("expected_strategy", {})
@@ -304,8 +395,8 @@ def predict_strategy(
         "weather": bool(weather_package.get("cache_status") == "hit"),
     }
     payload = {
-        "event": {**event, "event_status": event_status},
-        "driver": {"driver_code": driver_code, "entry_status": driver_context, "confirmed": participant is not None},
+        "event": {**event, **distance_context, "race_laps": target_distance, "event_status": event_status},
+        "driver": {"driver_code": driver_code, "entry_status": driver_context, "confirmed": participant is not None or bool(roster_driver and roster_driver.get("season_lineup_confirmed")), "history_source": history_source},
         "driver_context": driver_context,
         "result": result,
         "strategy": expected_strategy.get("strategy"),
@@ -314,10 +405,14 @@ def predict_strategy(
         "confidence": {"score": result.get("confidence_score"), "level": result.get("confidence_level"), "is_win_probability": False},
         "weather": weather_package,
         "forecast": weather_package.get("forecast", {}),
-        "historical_context": {"track": historical_track, "weather": weather_context, "strategy": artifact.get("historical_context", {})},
+        "weather_context": forecast_weather_context,
+        "race_distance": distance_context,
+        "historical_context": {"track": historical_track, "weather": historical_weather_context, "strategy": artifact.get("historical_context", {})},
         "strategy_alternatives": result.get("strategy_alternatives", []),
         "strategy_score_breakdown": result.get("strategy_score_breakdown", {}),
         "model_metrics": result.get("model_metrics", {}),
+        "model_id": result.get("model_id"),
+        "model_version": result.get("model_version"),
         "prediction_timings": prediction_timings,
         "cache_hits": cache_hits,
         "timeline": _timeline(result.get("expected_strategy", {}), int(target_distance)),
@@ -328,7 +423,7 @@ def predict_strategy(
         "tyre_performance": [dict(row) for row in tyre_profile],
         "tyre_degradation": [dict(row) for row in degradation_curve],
         "historical_weather": event_weather,
-        "historical_weather_context": weather_context,
+        "historical_weather_context": historical_weather_context,
         "performance": {
             "seconds": round(perf_counter() - started, 3),
             "cache": "miss",

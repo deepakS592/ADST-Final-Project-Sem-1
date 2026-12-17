@@ -269,6 +269,33 @@ def get_historical_weather(
         return fallback_weather(race_name, race_info, str(error))
 
 
+# Stable circuit coordinates prevent geocoder ambiguity for venue names such
+# as Sakhir, Spielberg, Lusail and Miami Gardens. These are venue references,
+# not claims about an individual driver's live GPS position.
+_CIRCUIT_COORDINATES = {
+    "bahrain": (26.0325, 50.5106), "sakhir": (26.0325, 50.5106),
+    "jeddah": (21.6319, 39.1044), "melbourne": (-37.8497, 144.9680), "albert park": (-37.8497, 144.9680),
+    "shanghai": (31.3389, 121.2200), "suzuka": (34.8431, 136.5410),
+    "miami": (25.9581, -80.2389), "miami gardens": (25.9581, -80.2389),
+    "imola": (44.3439, 11.7167), "monaco": (43.7347, 7.4206), "monte carlo": (43.7347, 7.4206),
+    "barcelona": (41.5700, 2.2611), "montreal": (45.5000, -73.5228),
+    "spielberg": (47.2197, 14.7647), "red bull ring": (47.2197, 14.7647),
+    "silverstone": (52.0786, -1.0169), "spa-francorchamps": (50.4372, 5.9714), "spa": (50.4372, 5.9714),
+    "budapest": (47.5789, 19.2486), "hungaroring": (47.5789, 19.2486),
+    "zandvoort": (52.3888, 4.5409), "monza": (45.6156, 9.2811),
+    "baku": (40.3725, 49.8533), "singapore": (1.2914, 103.8644),
+    "austin": (30.1328, -97.6411), "cota": (30.1328, -97.6411),
+    "mexico city": (19.4042, -99.0907), "interlagos": (-23.7013, -46.6969), "sao paulo": (-23.7013, -46.6969),
+    "las vegas": (36.1147, -115.1730), "lusail": (25.4900, 51.4542),
+    "abu dhabi": (24.4672, 54.6031), "yas marina": (24.4672, 54.6031),
+    "sepang": (2.7600, 101.7380), "istanbul": (40.9517, 29.4050),
+    "portimao": (37.2270, -8.6267), "mugello": (43.9975, 11.3719),
+    "paul ricard": (43.2506, 5.7917), "sochi": (43.4057, 39.9578),
+    "nurburgring": (50.3356, 6.9475), "hockenheim": (49.3278, 8.5658),
+    "madrid": (40.4560, -3.6160),
+}
+
+
 def _resolve_coordinates(
     race_info: dict[str, Any],
     *,
@@ -289,6 +316,11 @@ def _resolve_coordinates(
         location_cache = {}
     location = str(race_info.get("location") or race_info.get("circuit") or "").strip()
     country = str(race_info.get("country") or "").strip()
+    circuit = str(race_info.get("circuit") or "").strip().casefold()
+    location_key = location.casefold()
+    for known_name, coordinates in _CIRCUIT_COORDINATES.items():
+        if circuit == known_name or location_key == known_name or location_key.startswith(f"{known_name},"):
+            return coordinates
     key = f"{location}|{country}".casefold()
     coordinate = location_cache.get(key)
     if not coordinate:
@@ -512,8 +544,23 @@ def weather_scenario_probabilities(weather_package: dict[str, Any]) -> dict[str,
     """
 
     forecast = weather_package.get("forecast", {})
+    if not forecast.get("available") and forecast.get("historical_fallback_available"):
+        # A climatology prior is not a forecast. Use the observed wet-hour share
+        # at this circuit as a conservative fallback until an event-date forecast
+        # enters the provider horizon.
+        wet_share = min(1.0, max(0.0, float(forecast.get("historical_wet_fraction") or 0.0)))
+        wet = wet_share * 0.5
+        damp = wet_share * 0.5
+        dry = max(0.0, 1.0 - wet_share)
+        total = dry + damp + wet or 1.0
+        return {
+            "available": True,
+            "weights": {"DRY": round(dry / total, 5), "DAMP": round(damp / total, 5), "WET": round(wet / total, 5)},
+            "source": "historical circuit weather prior; not an event-date forecast",
+            "uncertainty_note": "Historical wet-hour frequency is used only until a live event-date forecast becomes available.",
+        }
     if not forecast.get("available"):
-        return {"available": False, "weights": {"DRY": 1.0}, "source": "forecast unavailable; dry is a simulation assumption"}
+        return {"available": False, "weights": {"DRY": 1.0}, "source": "forecast and historical circuit weather unavailable; dry is a simulation assumption"}
     hourly = forecast.get("hourly", [])
     probs = [min(1.0, max(0.0, float(row["precipitation_probability"]) / 100.0)) for row in hourly
              if row.get("precipitation_probability") is not None]

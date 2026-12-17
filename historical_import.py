@@ -11,6 +11,7 @@ from config import HISTORICAL_CIRCUIT_LAPS_PATH, HISTORICAL_CIRCUIT_PIT_STOPS_PA
 from jolpica_f1 import JolpicaError, JolpicaF1Client, circuit_fields, race_date
 from services.data_service import _event_id, app_today, circuit_identity_key, import_project_data, sync_circuit_history_data
 from services.database import connect, initialize_schema
+from services.ingestion.ledger import finish_ingestion, start_ingestion
 
 
 LAP_COLUMNS = [
@@ -110,6 +111,31 @@ def _add_race(
 
 
 def update_historical_circuit_data(
+    *, client: JolpicaF1Client | None = None, asof_date: date | None = None,
+    event_ids: set[str] | None = None,
+) -> dict[str, Any]:
+    """Record and run an idempotent circuit-history backfill."""
+    api = client or JolpicaF1Client()
+    run_id = start_ingestion("Jolpica F1", "historical_circuit_laps")
+    try:
+        result = _update_historical_circuit_data(client=api, asof_date=asof_date, event_ids=event_ids)
+    except Exception as error:
+        finish_ingestion(run_id, status="FAILED", error=error)
+        raise
+    targets = result.get("targets", [])
+    shortfall = sum(max(0, int(item.get("races_needed", 0)) - int(item.get("races_imported", 0))) for item in targets)
+    finish_ingestion(
+        run_id, status="PARTIAL" if shortfall else "SUCCEEDED",
+        records_retrieved=int(result.get("historical_laps_added", 0)) + int(result.get("historical_pit_stops_added", 0)),
+        records_inserted=int(result.get("historical_laps_added", 0)) + int(result.get("historical_pit_stops_added", 0)),
+        records_failed=shortfall,
+        retry_count=int(getattr(api, "retry_count", 0)),
+    )
+    result["ingestion_run_id"] = run_id
+    return result
+
+
+def _update_historical_circuit_data(
     *, client: JolpicaF1Client | None = None, asof_date: date | None = None,
     event_ids: set[str] | None = None,
 ) -> dict[str, Any]:

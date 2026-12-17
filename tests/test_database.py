@@ -28,17 +28,26 @@ def test_event_and_driver_selectors_use_real_database_rows():
     assert len(drivers) == actual
 
 
-def test_upcoming_schedule_is_source_backed_and_driver_context_is_unconfirmed():
+def test_upcoming_schedule_does_not_mislabel_unpublished_event_entries_as_confirmed():
     from services.data_service import driver_options_for_event
 
     with connect() as connection:
         row = connection.execute("SELECT event_id FROM events WHERE season_status='upcoming' ORDER BY event_date LIMIT 1").fetchone()
     assert row is not None
     options = driver_options_for_event(row["event_id"])
-    assert options["selection_type"] == "historical_candidates"
     assert options["confirmed"] is False
-    assert options["drivers"]
-    assert all(item["entry_status"].startswith("historical candidate") for item in options["drivers"])
+    assert options["entries_available"] is False
+    if options["selection_type"] == "season_roster":
+        assert all(item["event_entry_confirmed"] is False for item in options["drivers"])
+        if options["season_lineup_confirmed"]:
+            assert all("event-specific entry not separately published" in item["entry_status"] for item in options["drivers"])
+        else:
+            assert all("last observed season lineup" in item["entry_status"] for item in options["drivers"])
+    else:
+        assert options["selection_type"] == "unavailable"
+        assert options["drivers"] == []
+    confirmed_only = driver_options_for_event(row["event_id"], include_historical_candidates=True)
+    assert confirmed_only["candidates"] == []
 
 
 def test_quality_checks_find_no_duplicate_event_driver_lap_keys():

@@ -64,7 +64,12 @@ def test_season_transition_sequence_uses_calendar_and_observations(transition_da
     # After the last scheduled race date, the primary dashboard advances to the
     # first published event of the next season without creating any observations.
     after_finale = date(2040, 11, 11)
-    assert data_service.season_state(ongoing_season, after_finale)["state"] == "SEASON COMPLETE"
+    completed = data_service.season_state(ongoing_season, after_finale)
+    assert completed["state"] == "DATA INCOMPLETE"
+    assert completed["calendar_status"] == "COMPLETE"
+    assert completed["scheduled_races"] == 2
+    assert completed["observed_races"] == 1
+    assert completed["missing_race_observations"] == 1
     catalog = data_service.season_catalog(after_finale)
     assert catalog["active_season"] == next_season
     assert catalog["active_season_state"] == "PRE-SEASON"

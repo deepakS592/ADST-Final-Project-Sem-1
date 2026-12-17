@@ -13,6 +13,26 @@ cache/
 
 # Editor settings
 .vscode/
+.env
 
 # Temporary test database
 .pytest-run-probe.sqlite
+
+# Local environments and temporary files
+.venv/
+__pycache__/
+.pytest_cache/
+cache/
+.env
+
+# SQLite temporary files and backups
+database/*.db-wal
+database/*.db-shm
+database/*.db-journal
+database/*.sqlite
+database/*.sqlite3
+database/*backup*
+database/*before-*
+
+# Local test artifacts
+work/

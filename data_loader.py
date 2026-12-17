@@ -478,7 +478,11 @@ def build_event_calendar(
         race = _text(row.get("Race"))
         season = int(pd.to_numeric(row.get("Season"), errors="coerce"))
         round_number = int(pd.to_numeric(row.get("Round"), errors="coerce") or 0)
-        same_event = observed[observed["Race"].astype(str).eq(race)] if not observed.empty else pd.DataFrame()
+        target_circuit = _normalize_circuit(row.get("Circuit"))
+        same_event = observed[
+            observed["Race"].astype(str).eq(race)
+            & observed.get("Circuit", pd.Series(index=observed.index, dtype=str)).map(_normalize_circuit).eq(target_circuit)
+        ] if not observed.empty and target_circuit else pd.DataFrame()
         event_row = same_event.sort_values("Season").iloc[-1] if not same_event.empty else pd.Series(dtype=object)
         race_day = row["EventDate"]
         previous_rows = laps.copy()
@@ -489,8 +493,16 @@ def build_event_calendar(
             same_race_history = previous_rows[previous_rows["Race"].astype(str).eq(race)]
         else:
             same_race_history = pd.DataFrame()
-        distance_values = pd.to_numeric(same_race_history.get("RaceLaps"), errors="coerce").dropna() if "RaceLaps" in same_race_history else pd.Series(dtype=float)
-        distance = int(distance_values.median()) if not distance_values.empty else None
+        if target_circuit and "Circuit" in same_race_history:
+            same_race_history = same_race_history[same_race_history["Circuit"].map(_normalize_circuit).eq(target_circuit)]
+        if not same_race_history.empty and {"Season", "Round", "RaceLaps"}.issubset(same_race_history.columns):
+            sample_events = same_race_history.groupby(["Season", "Round", "Race"], dropna=False)["RaceLaps"].first()
+            distance_values = pd.to_numeric(sample_events, errors="coerce").dropna()
+        else:
+            distance_values = pd.Series(dtype=float)
+        distance = int(round(float(distance_values.median()))) if not distance_values.empty else None
+        sample_size = int(len(distance_values))
+        distance_confidence = "HIGH" if sample_size >= 4 and distance_values.value_counts(normalize=True).iloc[0] >= .75 else "MEDIUM" if sample_size >= 2 else "LOW" if sample_size else "NONE"
         scheduled_start = pd.to_datetime(row.get("RaceStartTimeUTC"), utc=True, errors="coerce")
         actual_start = scheduled_start.isoformat() if pd.notna(scheduled_start) else None
         safe_cutoff = f"{race_day.isoformat()}T00:00:00Z"
@@ -505,6 +517,9 @@ def build_event_calendar(
             "EventDate": race_day.isoformat(),
             "RaceLaps": distance,
             "RaceLapsSource": "prior same-event median; estimate" if distance else "unavailable",
+            "RaceLapsSampleSize": sample_size,
+            "RaceLapsConfidence": distance_confidence,
+            "RaceLapsUncertainty": ({"observed_min_laps": int(distance_values.min()), "observed_max_laps": int(distance_values.max())} if sample_size else None),
             "CalendarStatus": _text(row.get("Status"), "schedule entry"),
             "EventStatus": "CURRENT" if race_day == current_day else "UPCOMING" if race_day > current_day else "COMPLETED",
             "RaceStartTimeUTC": actual_start,
@@ -533,7 +548,7 @@ def build_event_calendar(
                 if match.empty:
                     continue
                 index = match.index[0]
-                for column in ("Race", "OfficialEventName", "Circuit", "Country", "Location", "EventDate", "RaceLaps", "RaceLapsSource", "RaceStartTimeUTC", "RaceStartTimeSource", "SourceURL"):
+                for column in ("Race", "OfficialEventName", "Circuit", "Country", "Location", "EventDate", "RaceLaps", "RaceLapsSource", "RaceLapsSampleSize", "RaceLapsConfidence", "RaceLapsUncertainty", "RaceStartTimeUTC", "RaceStartTimeSource", "SourceURL"):
                     value = override.get(column)
                     if value is not None and str(value).strip():
                         if column == "RaceLaps":
@@ -548,6 +563,17 @@ def build_event_calendar(
                     event_day = pd.to_datetime(calendar.loc[index, "EventDate"], errors="coerce")
                     calendar.loc[index, "DataCutoffTimeUTC"] = f"{event_day.date().isoformat()}T00:00:00Z" if pd.notna(event_day) else calendar.loc[index, "DataCutoffTimeUTC"]
     return calendar.sort_values(["Season", "Round"]).reset_index(drop=True)
+
+
+def _normalize_circuit(value: Any) -> str:
+    """Use the supplied circuit identity conservatively; unknown labels never match."""
+    text = " ".join(str(value or "").strip().casefold().split())
+    aliases = {
+        "bahrain": "sakhir", "bahrain international circuit": "sakhir", "sakhir": "sakhir",
+        "austin": "circuit of the americas", "cota": "circuit of the americas",
+        "circuit of the americas": "circuit of the americas",
+    }
+    return aliases.get(text, text)
 
 
 def drivers_available_before(laps: pd.DataFrame, season: int, cutoff_time: str | pd.Timestamp) -> list[str]:

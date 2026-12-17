@@ -202,14 +202,16 @@ def _build_missing_future_bundles(today: date, *, after_date: str | None = None)
     """Build only missing or stale cutoff bundles whose dates can include current data."""
     from pre_race_analysis import build_prediction_bundle, clear_pre_race_caches, prediction_bundle_status
 
+    # Also prepare retrospective pre-race simulations for current-season
+    # calendar rounds whose race timing feed has not been imported.
     query = (
-        "SELECT * FROM events WHERE event_date>=? "
-        "AND LOWER(season_status) IN ('upcoming','current/scheduled')"
+        "SELECT * FROM events WHERE (event_date>=? OR season=?) "
+        "AND LOWER(season_status) IN ('upcoming','current/scheduled','historical','completed','calendar-only')"
     )
-    params: list[str] = [today.isoformat()]
+    params: list[object] = [today.isoformat(), int(today.year)]
     if after_date:
-        query += " AND event_date>?"
-        params.append(str(after_date)[:10])
+        query += " AND (season=? OR event_date>?)"
+        params.extend([int(today.year), str(after_date)[:10]])
     query += " ORDER BY event_date,season,round"
     with connect() as connection:
         targets = [dict(row) for row in connection.execute(query, params)]
@@ -314,24 +316,77 @@ def run_startup_sync(*, today: date | None = None, calendar_updater=None, fastf1
         raise
 
 
+def _refresh_recent_circuit_maps(today: date, *, limit: int = 5) -> list[dict]:
+    """Backfill a few recent GPS track layouts per sync using FastF1 telemetry."""
+    with connect() as connection:
+        rows = [dict(row) for row in connection.execute(
+            "SELECT e.event_id,e.season,e.round,e.race FROM events e "
+            "WHERE e.season BETWEEN ? AND ? AND e.event_date<? "
+            "AND EXISTS (SELECT 1 FROM laps l WHERE l.event_id=e.event_id) "
+            "AND NOT EXISTS (SELECT 1 FROM circuit_layouts c WHERE c.event_id=e.event_id) "
+            "ORDER BY e.event_date DESC,e.season DESC,e.round DESC LIMIT ?",
+            (max(2018, today.year - 8), today.year, today.isoformat(), max(1, int(limit))),
+        )]
+    if not rows:
+        return []
+    try:
+        from services.circuit_intelligence import refresh_event_layout
+    except Exception as error:
+        return [{"status": "UNAVAILABLE", "reason": str(error)[:180]}]
+    results = []
+    for row in rows:
+        try:
+            results.append(refresh_event_layout(str(row["event_id"])))
+        except Exception as error:
+            LOGGER.warning("Circuit map refresh failed for %s: %s", row.get("race"), error)
+            results.append({"event_id": row["event_id"], "status": "FAILED", "reason": str(error)[:180]})
+    return results
+
+
 def schedule_startup_sync() -> bool:
-    """Start one best-effort daemon sync per app process, outside test imports."""
+    """Run an automatic, idempotent data refresh at launch and every 12 hours.
+
+    SQLite job leases ensure that multiple local/WSGI workers do not all call
+    FastF1 and Jolpica at once. Set F1_AUTO_SYNC_HOURS to change the interval or
+    F1_STARTUP_SYNC=0 to disable automatic network synchronization.
+    """
     global _STARTED
     if os.getenv("F1_STARTUP_SYNC", "1").strip().casefold() in {"0", "false", "no", "off"}:
         return False
-    # Tests exercise run_startup_sync with a fake source; importing app under
-    # pytest must not initiate network requests or mutate the packaged database.
     if "pytest" in sys.modules:
         return False
     with _START_LOCK:
         if _STARTED:
             return False
         _STARTED = True
+
     def worker() -> None:
+        from services.ingestion.ledger import claim_sync_job, finish_sync_job
         try:
-            LOGGER.info("Running race-calendar and completed-race startup sync")
-            run_startup_sync()
-        except Exception:
-            LOGGER.exception("Startup data sync stopped; the existing local snapshot remains available")
-    threading.Thread(target=worker, name="f1-startup-sync", daemon=True).start()
+            interval_hours = max(1, int(os.getenv("F1_AUTO_SYNC_HOURS", "12")))
+        except ValueError:
+            interval_hours = 12
+        interval_seconds = interval_hours * 3600
+        # Give Flask time to finish initializing before the first refresh.
+        threading.Event().wait(5)
+        while True:
+            slot = int(datetime.now(timezone.utc).timestamp() // interval_seconds)
+            job_key = f"automatic-f1-refresh:{slot}"
+            if claim_sync_job(job_key, "automatic_f1_refresh", stale_after_minutes=180):
+                try:
+                    LOGGER.info("Running automatic F1 calendar, race-data and track-map refresh")
+                    result = run_startup_sync()
+                    result["circuit_maps"] = _refresh_recent_circuit_maps(app_today(), limit=5)
+                    status = str(result.get("sync_status") or "complete").upper()
+                    finish_sync_job(job_key, status="SUCCEEDED" if status == "COMPLETE" else "PARTIAL", result=result)
+                except Exception as error:
+                    LOGGER.exception("Automatic F1 data sync failed; existing local data remains available")
+                    finish_sync_job(job_key, status="FAILED", error=error)
+            # Align the next check to the configured interval. Weather is refreshed
+            # independently by the dashboard while a race is selected.
+            now_slot = int(datetime.now(timezone.utc).timestamp() // interval_seconds)
+            wait_for = max(60, ((now_slot + 1) * interval_seconds) - datetime.now(timezone.utc).timestamp())
+            threading.Event().wait(wait_for)
+
+    threading.Thread(target=worker, name="f1-automatic-sync", daemon=True).start()
     return True

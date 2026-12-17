@@ -1,0 +1,260 @@
+{
+  "yas_marina": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Yas_Marina_Circuit.webp",
+    "label": "Abu Dhabi"
+  },
+  "cota": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Circuit_of_The_Americas.webp",
+    "label": "Austin"
+  },
+  "baku": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Baku_City_Circuit.webp",
+    "label": "Baku"
+  },
+  "barcelona": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Circuit_de_Barcelona_Catalunya.webp",
+    "label": "Barcelona"
+  },
+  "hungaroring": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Hungaroring.webp",
+    "label": "Budapest"
+  },
+  "hockenheim": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 55918,
+    "path": "/static/tracks/official/hockenheim.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Germany_Circuit_Hockenheim.webp",
+    "label": "Hockenheim"
+  },
+  "imola": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Imola_Circuit.webp",
+    "label": "Imola"
+  },
+  "istanbul": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 42232,
+    "path": "/static/tracks/official/istanbul.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Turkey_Circuit.webp",
+    "label": "Istanbul"
+  },
+  "jeddah": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Jeddah_Circuit.webp",
+    "label": "Jeddah"
+  },
+  "sepang": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Sepang_International_Circuit.webp",
+    "label": "Kuala Lumpur"
+  },
+  "las_vegas": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 39778,
+    "path": "/static/tracks/official/las_vegas.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Las_Vegas_Circuit.webp",
+    "label": "Las Vegas"
+  },
+  "paul_ricard": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 49668,
+    "path": "/static/tracks/official/paul_ricard.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/France_Circuit.webp",
+    "label": "Le Castellet"
+  },
+  "lusail": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Lusail_Circuit.webp",
+    "label": "Lusail"
+  },
+  "madrid": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 86344,
+    "path": "/static/tracks/official/madrid.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/common/f1/2026/track/2026trackmadringdetailed.webp",
+    "label": "Madrid"
+  },
+  "singapore": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Marina_Bay_Circuit.webp",
+    "label": "Marina Bay"
+  },
+  "albert_park": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Albert_Park_Circuit.webp",
+    "label": "Melbourne"
+  },
+  "mexico_city": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Autodromo_Hermanos_Rodriguez.webp",
+    "label": "Mexico City"
+  },
+  "miami": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 57470,
+    "path": "/static/tracks/official/miami.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Miami_Circuit.webp",
+    "label": "Miami"
+  },
+  "monaco": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 49986,
+    "path": "/static/tracks/official/monaco.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Monaco_Circuit.webp",
+    "label": "Monaco"
+  },
+  "montreal": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Circuit_Gilles_Villeneuve.webp",
+    "label": "Montreal"
+  },
+  "monza": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Monza_Circuit.webp",
+    "label": "Monza"
+  },
+  "mugello": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 52268,
+    "path": "/static/tracks/official/mugello.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Tuscany_Circuit.webp",
+    "label": "Mugello"
+  },
+  "nurburgring": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 49312,
+    "path": "/static/tracks/official/nurburgring.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Germany_Circuit.webp",
+    "label": "Nürburgring"
+  },
+  "portimao": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 48876,
+    "path": "/static/tracks/official/portimao.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Portugal_Circuit.webp",
+    "label": "Portimao"
+  },
+  "bahrain": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 48424,
+    "path": "/static/tracks/official/bahrain.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Bahrain_Circuit.webp",
+    "label": "Sakhir"
+  },
+  "interlagos": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Interlagos_Circuit.webp",
+    "label": "Sao Paulo"
+  },
+  "shanghai": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Shanghai_Circuit.webp",
+    "label": "Shanghai"
+  },
+  "silverstone": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Silverstone_Circuit.webp",
+    "label": "Silverstone"
+  },
+  "sochi": {
+    "status": 200,
+    "mime": "image/webp",
+    "format": "WEBP",
+    "width": 1252,
+    "height": 704,
+    "bytes": 50546,
+    "path": "/static/tracks/official/sochi.webp",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Russia_Circuit.webp",
+    "label": "Sochi"
+  },
+  "spa": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Spa-Francorchamps.webp",
+    "label": "Spa-Francorchamps"
+  },
+  "red_bull_ring": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Red_Bull_Ring.webp",
+    "label": "Spielberg"
+  },
+  "suzuka": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Suzuka_Circuit.webp",
+    "label": "Suzuka"
+  },
+  "zandvoort": {
+    "status": "FAILED",
+    "error": "HTTP Error 404: Not Found",
+    "url": "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/Zandvoort_Circuit.webp",
+    "label": "Zandvoort"
+  }
+}

@@ -409,6 +409,18 @@ def build_prediction_bundle(
         verified, _ = load_prediction_bundle(event_id, cutoff, version)
         if verified is None:
             raise RuntimeError("The atomically installed model bundle failed final validation.")
+        from services.model_registry import register_artifact
+        feature_schema = ([f"lap:{name}" for name in list(lap_artifact.get("categorical_features", [])) + list(lap_artifact.get("numeric_features", []))]
+                          + [f"pit:{name}" for name in list(pit_artifact.get("categorical_features", [])) + list(pit_artifact.get("numeric_features", []))])
+        registry = register_artifact(
+            model_name=f"pre_race_bundle:{event_id}",
+            version=f"{pd.to_datetime(cutoff, utc=True).strftime('%Y%m%dT%H%M%SZ')}:{hashlib.sha256(version.encode('utf-8')).hexdigest()[:8]}:{fingerprint}",
+            artifact_path=path, feature_schema=feature_schema,
+            training_window=f"strictly before {cutoff}", data_fingerprint=fingerprint,
+            metrics={"training_rows": int(len(cutoff_laps)), "training_event_count": int(cutoff_laps[["Season", "Race"]].drop_duplicates().shape[0])},
+            approval_status="CUTOFF_VALIDATED",
+        )
+        verified["registry"] = {"model_id": registry["model_id"], "version": registry["version"]}
         return path
     finally:
         temporary.unlink(missing_ok=True)
@@ -633,8 +645,12 @@ def _scenario_override(condition: str, race_info: dict[str, Any], forecast: dict
         "wind_speed": forecast.get("wind_speed"),
         "wind_direction": forecast.get("wind_direction"),
         "weather_certainty": "MEDIUM" if forecast.get("available") else "LOW",
-        "source": "Open-Meteo forecast scenario" if forecast.get("available") else "forecast unavailable; dry baseline assumption",
-        "reason": f"{condition} scenario generated from event-date forecast variables; scenario weights are heuristic and not calibrated.",
+        "source": ("Open-Meteo forecast scenario" if forecast.get("available") else
+                   "historical circuit weather prior; not an event-date forecast" if forecast.get("historical_fallback_available") else
+                   "forecast and historical circuit weather unavailable; dry baseline assumption"),
+        "reason": (f"{condition} scenario generated from event-date forecast variables; scenario weights are heuristic and not calibrated."
+                   if forecast.get("available") else
+                   f"{condition} scenario uses historical circuit wet-hour frequency as a fallback, not a live forecast."),
         "hourly": forecast.get("hourly", []),
     }
 

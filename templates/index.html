@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#090b0e">
   <meta name="description" content="Formula 1 strategy control room for cutoff-safe race analysis, tyre history and pit planning.">
   <title>F1 Pitwall | Strategy Control</title>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=season-transition-1">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}?v=historical-archive-layout-2">
 </head>
 <body>
   <div class="scanline" aria-hidden="true"></div>
@@ -49,6 +49,7 @@
             <div><span>DISTANCE</span><b id="focus-race-laps">RACE DISTANCE · —</b></div>
             <div><span>CUTOFF BUNDLE</span><b id="focus-model-status">CHECKING</b></div>
           </div>
+          <p id="race-distance-note" class="official-name" aria-live="polite"></p>
         </div>
         <div class="car-stage" aria-label="Local F1 car illustration">
           <div class="car-stamp">PIT<br><b>WALL</b></div>
@@ -63,7 +64,7 @@
             <div class="driver-number" id="driver-number">—</div>
             <div class="driver-card-copy"><span class="eyebrow">DRIVER NUMBER</span><b id="driver-name">Select a driver</b><span id="driver-team">Track analysis is ready without a driver</span></div>
           </div>
-          <div class="driver-facts"><span id="driver-meta">Choose a driver to load historical context.</span><b id="driver-entry-status">ENTRY NOT SELECTED</b><span id="focus-driver-note"></span></div>
+          <div class="driver-facts"><span id="driver-meta">Choose a driver to load historical context.</span><b id="driver-entry-status">ENTRY NOT SELECTED</b><span id="focus-driver-note"></span><a id="driver-roster-source" class="driver-roster-source" hidden target="_blank" rel="noopener noreferrer">Open official season lineup source ↗</a></div>
           <label class="select-control driver-select"><span>DRIVER</span><select id="driver-select" disabled><option value="">Loading drivers…</option></select></label>
           <button id="predict-button" class="predict-button" type="button" disabled><span class="predict-icon">↗</span><span>PREDICT PIT STRATEGY</span></button>
           <p id="prediction-availability" class="console-note">Track analysis is available before driver selection. Choose a driver to enable the offline strategy model.</p>
@@ -71,8 +72,50 @@
           <div id="analysis-status" class="analysis-status" role="status" aria-live="polite" hidden></div>
         </aside>
       </div>
-      <div class="hero-foot"><span><i class="foot-signal"></i> PRE-RACE · CUTOFF-SAFE WORKSPACE</span><span id="data-updated">LOCAL DATA SNAPSHOT</span></div>
+      <div class="hero-foot"><span><i class="foot-signal"></i> RACE STRATEGY · PRE-RACE & HISTORICAL WORKSPACE</span><span id="data-updated">LOCAL DATA SNAPSHOT</span></div>
     </section>
+
+    <section class="prediction-empty panel" id="prediction-empty" aria-live="polite">
+      <div class="empty-lock">01</div><div><span class="eyebrow red">STRATEGY RUNNER</span><h2 id="strategy-runner-title">Race analysis is ready</h2><p id="prediction-empty-note">Circuit history, tyre observations, pit windows and weather load before driver selection. Choose a driver to unlock the pre-race strategy plan.</p></div>
+      <span class="locked-state">DRIVER SELECTION REQUIRED</span>
+    </section>
+
+    <section id="results" class="results" hidden aria-labelledby="result-title">
+      <div class="result-heading"><div><span id="result-section-index" class="section-index">02 / PRE-RACE STRATEGY</span><h2 id="result-title">Recommended strategy</h2><p id="result-context" class="result-context"></p></div><span id="mode-pill" class="mode-pill">PRE-RACE</span></div>
+      <div class="summary-grid">
+        <article class="metric-card strategy-card"><span id="strategy-card-label">RECOMMENDED TYRE PLAN</span><strong id="strategy-value">—</strong><small id="strategy-subtitle">—</small></article>
+        <article class="metric-card"><span id="pit-window-label">PIT WINDOW</span><strong id="pit-window-value">—</strong><small id="pit-window-detail">—</small></article>
+        <article class="metric-card"><span id="primary-pit-label">PRIMARY PIT LAP</span><strong id="primary-pit-lap">—</strong><small id="stops-value">—</small></article>
+        <article class="metric-card"><span id="data-support-label">DATA SUPPORT</span><strong id="confidence-value">—</strong><small id="confidence-detail">Not a win probability</small></article>
+      </div>
+      <div class="prediction-grid">
+        <article class="prediction-card timeline-panel panel">
+          <div class="card-heading"><div><span class="eyebrow">RACE DISTANCE · <b id="distance-label">—</b></span><h3>Strategy timeline</h3></div><span class="card-tag">COMPOUND BY STINT</span></div>
+          <div id="timeline" class="timeline" aria-label="Recommended tyre strategy by lap"></div><div id="timeline-axis" class="timeline-axis"></div>
+          <div id="prediction-pit-lane" class="prediction-pit-lane"></div>
+          <div id="strategy-support" class="strategy-support"></div>
+          <p id="strategy-note" class="chart-note">Scenario weights are heuristic support, not probabilities of strategy success.</p>
+        </article>
+        <article class="prediction-card panel">
+          <div class="card-heading"><div><span id="comparison-eyebrow" class="eyebrow">FEASIBLE ALTERNATIVES</span><h3 id="comparison-title">Strategy comparison</h3></div><span id="comparison-card-tag" class="card-tag">API-RANKED PLANS</span></div>
+          <div id="comparison-list" class="comparison-list"></div>
+        </article>
+        <article class="prediction-card panel">
+          <div class="card-heading"><div><span class="eyebrow">DECISION TELEMETRY</span><h3 id="score-breakdown-title">Score breakdown</h3></div><span id="score-card-tag" class="card-tag">SECONDS · LOWER IS BETTER</span></div>
+          <div id="score-breakdown" class="score-breakdown"></div>
+        </article>
+        <article class="prediction-card panel">
+          <div class="card-heading"><div><span class="eyebrow">SOURCE-BACKED CONTEXT</span><h3 id="why-plan-title">Why this plan?</h3></div></div>
+          <ul id="why-list" class="why-list"></ul>
+          <div class="prediction-evidence"><span id="data-cutoff-label">TRAINING CUTOFF</span><b id="data-cutoff">—</b></div>
+          <div class="prediction-evidence"><span id="inventory-note-label">TYRE INVENTORY / NOMINATION</span><b id="inventory-note">—</b></div>
+          <p id="prediction-model-note" class="chart-note"></p>
+        </article>
+      </div>
+      <div class="prediction-foot"><span id="prediction-runtime">—</span><span id="prediction-cache-status">—</span></div>
+      <p id="results-disclaimer" class="disclaimer">Educational pre-race estimate. Weather weights are heuristic, unconfirmed future entries are not official grid data, and estimated times are not calibrated guarantees.</p>
+    </section>
+
 
     <div class="workspace-grid">
       <div class="workspace-main">
@@ -86,12 +129,13 @@
             <div class="track-map-cell">
               <div class="track-map-frame">
                 <img id="track-map" alt="Local circuit outline" hidden>
+                <svg id="track-svg" class="track-map-svg" viewBox="0 0 600 360" role="img" aria-label="Circuit session trace" hidden></svg>
                 <div id="track-map-fallback" class="track-map-fallback"><span class="fallback-mark">⌁</span><b>TRACK MAP UNAVAILABLE</b><small>Circuit analysis remains available</small></div>
               </div>
               <div class="track-map-caption"><b id="track-map-title">CIRCUIT</b><span id="track-map-meta">Waiting for event metadata</span></div>
             </div>
             <div class="history-cell">
-              <div class="history-heading"><div><span class="eyebrow red">CIRCUIT HISTORY USED</span><h3 id="circuit-history-message">Loading completed race history…</h3></div><strong id="circuit-history-count">— / 6</strong></div>
+              <div class="history-heading"><div><span class="eyebrow red">CIRCUIT HISTORY USED</span><h3 id="circuit-history-message">Loading completed race history…</h3></div><strong id="circuit-history-count">— / 5</strong></div>
               <div id="circuit-history-years" class="history-years" aria-label="Circuit history race years">—</div>
               <div id="circuit-coverage-metrics" class="coverage-metrics"></div>
               <div id="circuit-race-list" class="circuit-race-list"></div>
@@ -129,6 +173,10 @@
       </div>
 
       <aside class="workspace-rail" aria-label="Weather, data and model status">
+        <section class="rail-card data-quality-card panel" aria-labelledby="live-monitor-title">
+          <div class="card-heading"><div><span class="eyebrow">SESSION FRESHNESS</span><h3 id="live-monitor-title">Live race monitor</h3></div><span id="live-status" class="card-tag">CHECKING</span></div>
+          <p id="live-detail" class="chart-note">Checking whether a permitted live recorder is connected.</p>
+        </section>
         <section class="rail-card weather-card panel" aria-labelledby="weather-title">
           <div class="card-heading"><div><span class="eyebrow">LIVE CONDITIONS / EVENT FORECAST</span><h3 id="weather-title">Weather telemetry</h3></div><span id="weather-updated" class="card-tag">WAITING</span></div>
           <div class="weather-grid">
@@ -150,6 +198,11 @@
           <p id="data-quality-note" class="chart-note">Coverage is read from the local SQLite and event-context APIs.</p>
         </section>
 
+        <section class="rail-card data-quality-card panel" aria-labelledby="data-center-title">
+          <div class="card-heading"><div><span class="eyebrow">OPERATIONS</span><h3 id="data-center-title">Data Center</h3></div><span id="data-center-status" class="card-tag">CHECKING</span></div>
+          <div id="data-center-grid" class="data-quality-grid"></div>
+        </section>
+
         <section class="rail-card model-card panel" aria-labelledby="model-title">
           <div class="card-heading"><div><span class="eyebrow">MACHINE-LEARNING SYSTEM</span><h3 id="model-title">Model performance</h3></div><span class="card-tag">RANDOM FOREST</span></div>
           <div class="model-unit"><span>LAP-TIME REGRESSION</span><div id="model-lap-metrics" class="model-metrics"></div></div>
@@ -163,68 +216,22 @@
           </div>
           <p id="model-note" class="chart-note model-note">Prediction runs only after selecting a driver and pressing Predict. Fitted bundles are loaded offline.</p>
         </section>
+
+        <section class="rail-card model-card panel" aria-labelledby="accuracy-title">
+          <div class="card-heading"><div><span class="eyebrow">OBSERVED OUTCOMES</span><h3 id="accuracy-title">Prediction accuracy</h3></div><span id="accuracy-sample" class="card-tag">NO SAMPLE</span></div>
+          <div id="accuracy-summary" class="model-state-grid"><div><span>STOP-COUNT MAE</span><b>Not yet measured</b></div><div><span>TYRE SEQUENCE MATCH</span><b>Not yet measured</b></div><div><span>PIT-WINDOW DEVIATION</span><b>Not yet measured</b></div></div>
+          <p class="chart-note">Only completed events with comparable observations are evaluated. Simulated race time is not actual duration.</p>
+        </section>
       </aside>
     </div>
 
-    <section class="prediction-empty panel" id="prediction-empty" aria-live="polite">
-      <div class="empty-lock">01</div><div><span class="eyebrow red">STRATEGY RUNNER</span><h2>Race analysis is ready</h2><p id="prediction-empty-note">Circuit history, tyre observations, pit windows and weather load before driver selection. Choose a driver to unlock the pre-race strategy plan.</p></div>
-      <span class="locked-state">DRIVER SELECTION REQUIRED</span>
-    </section>
 
-    <section id="results" class="results" hidden aria-labelledby="result-title">
-      <div class="result-heading"><div><span class="section-index">02 / PRE-RACE STRATEGY</span><h2 id="result-title">Recommended strategy</h2><p id="result-context" class="result-context"></p></div><span id="mode-pill" class="mode-pill">PRE-RACE</span></div>
-      <div class="summary-grid">
-        <article class="metric-card strategy-card"><span>RECOMMENDED TYRE PLAN</span><strong id="strategy-value">—</strong><small id="strategy-subtitle">—</small></article>
-        <article class="metric-card"><span>PIT WINDOW</span><strong id="pit-window-value">—</strong><small id="pit-window-detail">—</small></article>
-        <article class="metric-card"><span>PRIMARY PIT LAP</span><strong id="primary-pit-lap">—</strong><small id="stops-value">—</small></article>
-        <article class="metric-card"><span>DATA SUPPORT</span><strong id="confidence-value">—</strong><small id="confidence-detail">Not a win probability</small></article>
-      </div>
-      <div class="prediction-grid">
-        <article class="prediction-card timeline-panel panel">
-          <div class="card-heading"><div><span class="eyebrow">RACE DISTANCE · <b id="distance-label">—</b></span><h3>Strategy timeline</h3></div><span class="card-tag">COMPOUND BY STINT</span></div>
-          <div id="timeline" class="timeline" aria-label="Recommended tyre strategy by lap"></div><div id="timeline-axis" class="timeline-axis"></div>
-          <div id="prediction-pit-lane" class="prediction-pit-lane"></div>
-          <div id="strategy-support" class="strategy-support"></div>
-          <p class="chart-note">Scenario weights are heuristic support, not probabilities of strategy success.</p>
-        </article>
-        <article class="prediction-card panel">
-          <div class="card-heading"><div><span class="eyebrow">FEASIBLE ALTERNATIVES</span><h3>Strategy comparison</h3></div><span class="card-tag">API-RANKED PLANS</span></div>
-          <div id="comparison-list" class="comparison-list"></div>
-        </article>
-        <article class="prediction-card panel">
-          <div class="card-heading"><div><span class="eyebrow">DECISION TELEMETRY</span><h3>Score breakdown</h3></div><span class="card-tag">SECONDS · LOWER IS BETTER</span></div>
-          <div id="score-breakdown" class="score-breakdown"></div>
-        </article>
-        <article class="prediction-card panel">
-          <div class="card-heading"><div><span class="eyebrow">SOURCE-BACKED CONTEXT</span><h3>Why this plan?</h3></div></div>
-          <ul id="why-list" class="why-list"></ul>
-          <div class="prediction-evidence"><span>TRAINING CUTOFF</span><b id="data-cutoff">—</b></div>
-          <div class="prediction-evidence"><span>TYRE INVENTORY / NOMINATION</span><b id="inventory-note">—</b></div>
-          <p id="prediction-model-note" class="chart-note"></p>
-        </article>
-      </div>
-      <div class="prediction-foot"><span id="prediction-runtime">—</span><span id="prediction-cache-status">—</span></div>
-      <p class="disclaimer">Educational pre-race estimate. Weather weights are heuristic, unconfirmed future entries are not official grid data, and estimated times are not calibrated guarantees.</p>
-    </section>
 
-    <details class="history-panel" id="history-panel">
-      <summary><span><small>SEPARATE HISTORICAL WORKSPACE</small><b>Historical analysis & backtesting</b></span><span class="summary-arrow">＋</span></summary>
-      <div class="history-content">
-        <p>Backtesting predicts from the strict pre-race cutoff, then compares the result with actual event stints and pit laps.</p>
-        <div class="history-controls">
-          <label class="select-control"><span>SEASON</span><select id="historical-season" disabled><option value="">Loading seasons…</option></select></label>
-          <label class="select-control"><span>COMPLETED RACE</span><select id="historical-event" disabled><option value="">Select a season first</option></select></label>
-          <label class="select-control"><span>DRIVER</span><select id="historical-driver" disabled><option value="">Select a race first</option></select></label>
-          <button id="historical-run" class="secondary-button" type="button" disabled>RUN BACKTEST ↗</button>
-        </div>
-        <div id="historical-result" class="historical-result" hidden></div>
-      </div>
-    </details>
 
     <footer><span>F1 PITWALL · STRATEGY CONTROL</span><span>FLASK <i>·</i> SQLITE <i>·</i> SCIKIT-LEARN</span><span class="footer-note">Historical metrics are validation results, not future-performance promises.</span></footer>
     <dialog id="quality-dialog" class="quality-dialog"><form method="dialog"><button class="dialog-close" aria-label="Close">×</button></form><span class="eyebrow red">DATA AUDIT</span><h2>Coverage & quality</h2><div id="quality-details"></div></dialog>
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   </main>
-  <script src="{{ url_for('static', filename='js/app.js') }}?v=season-transition-1"></script>
+  <script src="{{ url_for('static', filename='js/app.js') }}?v=historical-source-svg-3"></script>
 </body>
 </html>

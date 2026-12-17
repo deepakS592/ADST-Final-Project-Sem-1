@@ -12,10 +12,26 @@ The application is strategy support, not a race-control simulator. Its recommend
 - The preserved Random Forest lap-time regressor, next-tyre classifier, tyre degradation analysis and physically constrained strategy simulator.
 - A pre-race prediction flow that excludes the selected event and all rows on or after its conservative UTC event-date cutoff from model training.
 - Historical track context, pit-lap patterns, compound performance, current weather and event-date forecast when Open-Meteo can provide them.
-- A race-weekend dashboard that automatically selects the current or next scheduled event and lets users choose any current/upcoming event in any imported season. Track analysis loads before driver selection; the separate historical workflow remains for backtesting.
+- A race-weekend dashboard that automatically selects the current or next scheduled event and lets users choose any imported event (completed, current or upcoming) in any imported season. Track analysis loads before driver selection; the separate historical workflow remains for backtesting.
 - Local circuit SVGs for supported circuits, a driver card with source-backed racing number/team details, six-race circuit coverage, compound pace/degradation, pit-window distributions and historical strategy sequences.
 - Offline-built, cutoff-safe event bundles containing fitted models and circuit/tyre/strategy summaries; live predictions use only the selected driver's prior laps plus that bundle. Repeat predictions and compatible aggregates are cached.
 - Data import/update, model training, weather refresh and backtest commands.
+
+## Platform upgrade status
+
+Phase 0 prediction validation and the current season-driver roster are already part of this branch. The incremental platform foundation adds a durable ingestion ledger, idempotent one-shot sync job claims, a Jolpica response cache with retry/backoff and pagination completeness checks, and a season/event data-coverage API. It keeps the existing Flask, SQLite, Random Forest and strategy-engine paths.
+
+The new coverage endpoint is `GET /api/data-coverage?season=2026`; provider and job history is available at `GET /api/ingestion/status`, and last recorded provider ingestion outcomes at `GET /api/providers/status`. These endpoints report stored records and last runs, not a promise that an upstream provider is currently healthy. Race results and qualifying results are still not stored in dedicated tables.
+
+Synchronization is run outside the web process:
+
+```powershell
+python -m scripts.sync_all
+```
+
+The default job key is one run per UTC day; a successful key cannot be claimed twice. Use `--force` for a one-off additional run, or `--backfill-circuit-history` for the more request-intensive historical circuit enrichment. Configure Windows Task Scheduler, a local cron, or an independently configured Render Cron Job to invoke the command. Do not enable work in every Gunicorn worker. The web service no longer starts a background sync thread on app construction.
+
+SQLite remains the local default; `DATABASE_URL` routes PostgreSQL connections through the compatibility adapter, and ordered additive migration files are applied at schema initialization. PostgreSQL has not been integration-tested against a live disposable server in this environment. A resumable Jolpica historical importer stores available event schedules, identities, results, qualifying, lap/pit records and standings, but the 2006-to-latest archive has not been downloaded and field coverage varies. Event-specific FastF1 circuit geometry can be refreshed for one completed 2018+ event; live session data remains unavailable without an authenticated external recorder. Cutoff bundle artifacts are registered and validated by checksum, feature schema and fingerprint. Season/full-field backtesting and observed-outcome accuracy summaries are integrated. See [IMPLEMENTATION_STATUS.md](IMPLEMENTATION_STATUS.md) for exact scope and [docs/OPERATIONS.md](docs/OPERATIONS.md) for hosting limits.
 
 ---
 
@@ -46,9 +62,7 @@ python scripts/train_model.py --asof-upcoming
 python app.py
 ```
 
-Open `http://127.0.0.1:5000`. The app initializes the schema and performs the local import automatically on first start when the database is empty. `run_dashboard.bat` is a Windows launcher for the same Flask application.
-
-On app startup, a background sync refreshes the current local calendar year and the next published calendar, then checks recently completed schedule entries for missing **Race** session laps. It imports only those race sessions, updates SQLite and the precomputed cutoff fingerprints, and rebuilds bundles only for future event cutoffs that can include the new race. It does not request practice or qualifying sessions, create future driver entries, or block Flask from starting if an upstream source is unavailable. Set `F1_STARTUP_SYNC=0` to disable this background update.
+Open `http://127.0.0.1:5000`. The app initializes the schema and performs the local CSV bootstrap on first start when the database is empty. `run_dashboard.bat` is a Windows launcher for the same Flask application. To refresh schedules and recently completed race data, run `python -m scripts.sync_all` as a separate command/process; Flask/Gunicorn startup does not initiate background synchronization.
 
 The season selector includes every calendar season present in SQLite. The dashboard keeps the in-progress season primary while a later official calendar is selectable as a **PRE-SEASON** preview. Once the final scheduled race date passes in the configured `F1_APP_TIMEZONE`, focus advances to the next published season. Calendar rows without laps are labeled as calendar data; they do not count as race observations.
 
@@ -103,7 +117,7 @@ An event-date forecast is available only inside the provider's current forecast 
 
 The simulator ranks feasible two- and three-stint strategies using estimated lap times, circuit compound offsets/degradation blended with recent global F1 history, pit loss, weather adjustment and observed pit-transition support. Circuit-local analysis selects the six most recent completed circuit races strictly before the selected event cutoff, regardless of calendar gaps. If fewer than six exist, every available completed circuit race is used and the page reports the exact count, years, laps, stints, pit transitions, tyre observations and date range. Local values are shrunk toward the recent global profile according to sample size. The selected event and future rows cannot enter its own circuit sample. It applies the source project's compound inventory, stint-age and dry/wet constraints. Inventory quantities and pit loss are documented model assumptions, not official remaining tyre sets for an individual driver. One- and two-stop plans are exhaustively evaluated; for long dry races, three-stop plans use a five-lap coarse search and refine nearby pit laps for plans close to the best score. This bounds the search while keeping the most competitive three-stop plans in the comparison.
 
-The frontend uses a graphite/red pit-wall visual system and local circuit SVGs where available. It visualizes the selected race outline, event status/round/distance, circuit-history coverage, compound samples, tyre degradation, pit-window and strategy distributions, weather, driver number/team, the recommended compound sequence and model metrics. Analysis remains visible before a driver is selected. Scenario share is labeled as heuristic and is not presented as strategy-success probability. All local track statistics stop at the selected event cutoff. A circuit without supplied pre-cutoff observations remains explicitly empty; the prediction model shrinks toward recent all-circuit data instead of inventing local rows. Circuit geometry/length/turns are not shown when no local asset/metadata is available.
+The frontend keeps the graphite/red pit-wall visual system and displays imported event-specific FastF1 GPS traces with turn markers when available. Bundled SVG references are labelled illustrative and are restricted to their declared layout era; no map is invented for unavailable historical configurations. The dashboard also surfaces a live-recorder freshness state and an operations Data Center. Existing circuit history, tyre, weather, strategy, driver and model views remain in place. Scenario share is heuristic, and local track statistics stop at the selected event cutoff.
 
 The strategy search builds its per-stint lap-time totals with NumPy arrays rather than calling Python once per lap and candidate. Historical sequence and pit-window support are small, smoothed priors; they can influence ranking without overriding estimated lap time or physical feasibility. The model runs the dominant weather scenario and adds at most one meaningful contingency scenario. Compatible models, tyre profiles, track summaries and repeat event/driver predictions are cached. The prediction API exposes database, model, weather, strategy-generation, simulation and response timings plus cache-hit flags.
 
@@ -155,7 +169,7 @@ Refresh weather for one event (get its `event_id` from `/api/events`):
 python scripts/update_weather.py <event_id>
 ```
 
-The API endpoints include `/api/next-event` (also available as `/api/focus-event`), `/api/event-context/<event_id>` (race context, track asset, six-race circuit analysis, cached weather and matching model-bundle status), `/api/seasons`, `/api/events?season=2027&status=available` (current/upcoming calendar entries for the requested imported season), `/api/drivers?event_id=...`, `/api/predict`, `/api/backtest`, `/api/weather/<event_id>`, `/api/quality` and `/api/model-metrics`. The `available` event filter includes both the current event weekend and all upcoming races; it is not limited to the next race.
+The API endpoints include `/api/next-event` (also available as `/api/focus-event`), `/api/event-context/<event_id>` (race context, track asset or historical GPS reference, six-race circuit analysis, cached weather and matching model-bundle status), `/api/seasons`, `/api/events?season=2027&status=all` (all imported completed/current/upcoming events for the requested season), `/api/drivers?event_id=...`, `/api/predict`, `/api/backtest`, `/api/weather/<event_id>`, `/api/quality` and `/api/model-metrics`. The `available` event filter remains available for clients that specifically need only current/upcoming races.
 
 `event_id` has one canonical form: `{season}-{round:02d}-{sha1(season|round|race)[:10]}`, generated by `services.data_service._event_id` and stored as the SQLite `events.event_id` primary key. Event APIs, browser selections, prediction/backtest requests and model-bundle keys use that persisted ID unchanged. `scripts/train_model.py --asof-event` resolves the exact SQLite key; it does not create aliases or events. Copy the ID returned by the API or read from SQLite rather than reconstructing it.
 
@@ -191,6 +205,25 @@ python scripts/run_backtest.py <event_id> VER
 
 Replace the example driver code with a participant returned by the driver selector.
 
+## Historical records and prediction accuracy
+
+Historical imports are explicit and resumable; they do not run during Flask startup. Start with a dry run, then a bounded event sample:
+
+```powershell
+python -m scripts.backfill_historical --start-year 2006 --end-year LATEST --dry-run
+python -m scripts.backfill_historical --season 2025 --limit 2
+python -m scripts.backfill_historical --coverage
+python -m scripts.evaluate_predictions
+```
+
+The Jolpica-backed importer stores available race results, qualifying, identities, actual result participants, lap observations and pit stops. Missing source fields are left unknown. A local coverage command reports what is actually present. Predictions are stored for future comparison; the Prediction Accuracy dashboard uses completed races only and labels sample sizes. Existing backtesting remains available.
+
+Model artifact inventory and promotion are explicit offline operations. For example, `python -m scripts.evaluate_models --list` reads registry metadata. Register an artifact only after independent temporal evaluation with `--register`; promotion requires a measured metric and cannot pass a worse challenger. The registry does not replace or automatically activate existing Random Forest artifacts.
+
+## Database configuration
+
+Local development uses SQLite. Set `F1_DATABASE_PATH` to use another local/test file. To select PostgreSQL, set `DATABASE_URL` to a PostgreSQL connection URL and install runtime requirements. A Render `postgres://` URL is normalized. Before moving existing data, back up SQLite and use the additive, read-only-source copy tool described in [docs/DATABASE.md](docs/DATABASE.md). PostgreSQL execution and migration require a disposable PostgreSQL integration test before production use; this repository's current verification did not have a PostgreSQL server available.
+
 ## Tests
 
 ```powershell
@@ -210,3 +243,34 @@ The test suite covers SQLite setup/import, dynamic event and driver selection, F
 - Open-Meteo forecast range, geocoding, weather coverage and network availability can limit weather inputs. The app clearly labels missing data.
 - Lap-time errors and next-tyre accuracy vary by season, event and driver. Confidence is not a calibrated probability, and recommendations are not guaranteed.
 - The model does not have team telemetry, traffic, fuel-load estimates, safety-car forecasts or complete per-driver weekend tyre inventories.
+- The historical engine has not been used to download the entire archive. Results/qualifying/lap/pit-stop fields vary by source year; use the reported coverage before analysis.
+- Live timing is unavailable unless a supported, permitted live recording/provider setup is configured. Historical FastF1 data is never shown as live data.
+- Circuit SVG coverage includes existing stylized local assets, but historical layout identities and authoritative, licensed geometry are incomplete. Unknown or unsupported layouts must remain unavailable.
+- Prediction accuracy is early-stage and data-limited. The registry stores checksums and guards explicit promotion, but it is not connected to live bundle selection and does not retrain or auto-promote models.
+
+## Local historical data repair (recommended before testing)
+
+The bundled SQLite snapshot contains complete race-lap observations for 2019–2025 and partial 2026 observations. Earlier seasons are calendar/archive context only unless additional lap data is imported. To restore the full season calendar and fetch missing completed races where FastF1 provides them, run this once from the project root:
+
+```powershell
+python -m pip install -r requirements-runtime.txt
+python -m scripts.repair_local_data
+```
+
+This imports Jolpica calendar metadata for 1950 through the next season, then refreshes missing completed-race lap observations and rebuilds affected future prediction bundles. It does not invent tyre compounds, driver entries, weather, or lap records when a provider has no source data.
+
+To additionally fetch real FastF1 GPS track traces for completed events (can take many requests):
+
+```powershell
+python -m scripts.repair_local_data --maps
+```
+
+Pre-race prediction is available for 2019–2026 historical training coverage and the published 2027 future calendar where a valid cutoff bundle and eligible driver history exist. Actual historical tyre strategy requires recorded event laps; pre-2019 calendar rows alone cannot provide a real tyre strategy.
+
+## Rookie and incomplete-event prediction behaviour
+
+- A driver with personal pre-cutoff lap history is modelled from that driver's own observations.
+- A confirmed season-lineup rookie with no personal F1 laps can be modelled using prior same-team/teammate lap observations. The result is explicitly labelled as a team-history proxy and receives reduced confidence; it is not presented as the rookie's own historical performance.
+- If a completed current-season calendar event has no imported participant feed, the selector can use the last observed entry list from an earlier event in the same season. The UI labels these entries as not independently verified for the selected event. When actual event participant data exists, that takes precedence.
+- Startup synchronization prepares cutoff-safe prediction bundles for missing-observation rounds in the current season as well as future calendar events. Historical race observations are never included from after the selected event's cutoff.
+- Track maps prefer an available official Formula1.com circuit map image, then stored FastF1 GPS geometry, then a locally bundled schematic. If an official map URL is unavailable, the UI falls back rather than showing a broken image.

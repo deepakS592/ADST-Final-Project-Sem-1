@@ -1,6 +1,6 @@
 const $ = (selector) => document.querySelector(selector);
 const state = {
-  event: null, context: null, driver: null, lastPrediction: null,
+  event: null, context: null, driver: null, driverSelectionType: 'confirmed', seasonLineupSource: null, seasonLineupConfirmed: false, hasActualLapData: false, lastPrediction: null,
   seasons: [], seasonStates: [], activeSeason: null, seasonContext: null, raceOptions: [], drivers: [], metrics: null, quality: null,
   weather: null, modelBundleAvailable: false, modelBundleStatus: 'UNKNOWN', driverSelectionConfirmed: false,
   predictionState: 'UNKNOWN', eventStateTimer: null, eventStatePending: false, predictionBusy: false,
@@ -8,6 +8,7 @@ const state = {
 };
 const TYRE = { SOFT: '#ed5966', MEDIUM: '#efcc59', HARD: '#e5e8eb', INTERMEDIATE: '#71d09f', WET: '#5aaee1' };
 const SVG_NS = 'http://www.w3.org/2000/svg';
+let trackMapRenderId = 0;
 
 async function api(url, options = {}) {
   let response;
@@ -44,12 +45,112 @@ function cleanError(error, fallback) {
 }
 function setText(selector, value) { const node = $(selector); if (node) node.textContent = value == null ? '' : String(value); }
 function setOption(select, value, label) { const option = document.createElement('option'); option.value = value; option.textContent = label; select.append(option); }
+function renderTrackMap(track = {}, event = {}) {
+  const img = $('#track-map'), svg = $('#track-svg'), fallback = $('#track-map-fallback'), layout = track.layout;
+  const renderId = ++trackMapRenderId;
+  const localUrl = track.url || null;
+  const hasGps = ['SESSION_TRACE_STORED', 'HISTORICAL_REFERENCE'].includes(layout?.status)
+    && Array.isArray(layout.geometry?.points) && layout.geometry.points.length >= 2;
+  const historicalLabel = layout?.status === 'HISTORICAL_REFERENCE'
+    ? ` · historical GPS reference · ${layout.source_season || 'prior season'} · not event-specific` : '';
+  const label = `${track.circuit || event.circuit || 'Circuit'}${historicalLabel}`;
+  // Clear prior content before loading the newly selected event's map.
+  img.onload = null; img.onerror = null; img.removeAttribute('src'); img.hidden = true;
+  svg.replaceChildren(); svg.hidden = true; fallback.hidden = true;
+  const showInlineGps = () => {
+    if (renderId !== trackMapRenderId || !hasGps) return false;
+    svg.replaceChildren(); svg.hidden = false; img.hidden = true; fallback.hidden = true;
+    svg.setAttribute('viewBox', layout.geometry.view_box || '0 0 600 360');
+    svg.setAttribute('aria-label', `${label} TIF1 post-session GPS trace`);
+    const points = layout.geometry.points.map(([x, y]) => `${Number(x)} ${Number(y)}`).join(' ');
+    const path = document.createElementNS(SVG_NS, 'polyline');
+    path.setAttribute('points', points); path.setAttribute('fill', 'none'); path.setAttribute('stroke', '#f23845');
+    path.setAttribute('stroke-width', '9'); path.setAttribute('stroke-linecap', 'round'); path.setAttribute('stroke-linejoin', 'round'); svg.append(path);
+    const start = layout.geometry.start_finish;
+    if (Array.isArray(start)) {
+      const marker = document.createElementNS(SVG_NS, 'circle'); marker.setAttribute('cx', start[0]); marker.setAttribute('cy', start[1]);
+      marker.setAttribute('r', '7'); marker.setAttribute('fill', '#f5f2ec'); marker.setAttribute('stroke', '#15181d'); marker.setAttribute('stroke-width', '3');
+      const title = document.createElementNS(SVG_NS, 'title'); title.textContent = 'Start / finish reference from first telemetry sample'; marker.append(title); svg.append(marker);
+    }
+    (layout.geometry.turns || []).forEach((turn) => {
+      const group = document.createElementNS(SVG_NS, 'g'); group.classList.add('track-turn'); group.setAttribute('tabindex', '0'); group.setAttribute('role', 'button');
+      const name = `Turn ${turn.number || ''}${turn.letter || ''}`.trim(); group.setAttribute('aria-label', name);
+      const dot = document.createElementNS(SVG_NS, 'circle'); dot.setAttribute('cx', turn.x); dot.setAttribute('cy', turn.y); dot.setAttribute('r', '5');
+      dot.setAttribute('fill', '#e6c952'); dot.setAttribute('stroke', '#101318'); dot.setAttribute('stroke-width', '2');
+      const title = document.createElementNS(SVG_NS, 'title'); title.textContent = `${name} · TIF1 circuit information`; group.append(dot, title);
+      group.addEventListener('click', () => setText('#track-map-meta', `${label} · ${name} · TIF1 / TracingInsights source`));
+      group.addEventListener('focus', () => setText('#track-map-meta', `${label} · ${name} · TIF1 / TracingInsights source`)); svg.append(group);
+    });
+    setText('#track-map-meta', `${label} · TIF1 / TracingInsights GPS trace`);
+    return true;
+  };
+  const showImage = (url, { official = false, gps = false } = {}) => {
+    if (!url || renderId !== trackMapRenderId) return;
+    const absoluteUrl = new URL(url, document.baseURI).href;
+    img.onload = () => {
+      if (renderId !== trackMapRenderId || img.dataset.mapSource !== absoluteUrl) return;
+      img.hidden = false; svg.hidden = true; fallback.hidden = true;
+      if (gps && layout?.status === 'HISTORICAL_REFERENCE') setText('#track-map-meta', `${label} · SVG from event ${layout.source_event_id}`);
+      else if (official) setText('#track-map-meta', `Official Formula1.com circuit map · ${track.circuit || event.circuit || 'Circuit'} · ${track.official_local_url ? 'local copy' : 'external source'}${historicalLabel}`);
+    };
+    img.onerror = () => {
+      if (renderId !== trackMapRenderId || img.dataset.mapSource !== absoluteUrl) return;
+      img.onload = null; img.onerror = null; img.removeAttribute('src'); img.dataset.mapSource = '';
+      if (official && localUrl && localUrl !== url) { showImage(localUrl, { gps: localUrl === layout?.svg_url }); return; }
+      if (showInlineGps()) return;
+      img.hidden = true; fallback.hidden = false;
+    };
+    img.dataset.mapSource = absoluteUrl; img.hidden = false; fallback.hidden = true; img.src = absoluteUrl;
+  };
+  // Locally bundled, verified official maps are first so they work offline.
+  if (track.official_local_url) {
+    showImage(track.official_local_url, { official: true });
+    return;
+  }
+  // Prefer an existing local SVG over a remote map when the server is offline.
+  if (localUrl && (!track.official_map_url || track.official_map_usable === false)) {
+    showImage(localUrl, { gps: localUrl === layout?.svg_url });
+    return;
+  }
+  // FastF1 GPS geometry remains available when no official map can be loaded.
+  if (track.official_map_url && track.official_map_usable !== false) {
+    showImage(track.official_map_url, { official: true });
+    return;
+  }
+  if (hasGps && layout.svg_url) {
+    showImage(layout.svg_url, { gps: true });
+    return;
+  }
+  if (hasGps) {
+    showInlineGps();
+    return;
+  }
+  svg.replaceChildren(); svg.hidden = true;
+  if (track.url && track.status === 'ILLUSTRATIVE_REFERENCE') {
+    fallback.hidden = true; img.hidden = false; img.src = track.url;
+    setText('#track-map-meta', `${track.geometry_kind || 'Reference'} · layout era ${event.season || 'unknown'} · local schematic`);
+    return;
+  }
+  img.removeAttribute('src'); img.hidden = true; fallback.hidden = false;
+  const reason = track.reason || layout?.reason || 'No official F1 map or stored circuit geometry is available.';
+  const note = fallback.querySelector('small'); if (note) note.textContent = reason;
+}
+
 function seasonDataSummary(context = {}) {
   const availability = context.data_availability || {};
   const historical = availability.historical_data ? 'AVAILABLE' : 'UNAVAILABLE';
   const observations = count(availability.current_season_observations ?? context.observed_races ?? 0);
+  const scheduled = count(context.scheduled_races ?? context.calendar_events ?? 0);
+  const missing = count(context.missing_race_observations ?? 0);
+  const calendar = context.calendar_status || (context.state === 'SEASON COMPLETE' ? 'COMPLETE' : 'IN PROGRESS');
   const futureContext = availability.future_season_pre_race_context ? 'FUTURE-SEASON PRE-RACE CONTEXT' : 'SEASON CONTEXT';
-  return `CALENDAR DATA · HISTORICAL DATA ${historical} · CURRENT-SEASON OBSERVATIONS ${observations} · ${futureContext}`;
+  return `CALENDAR ${calendar} · OBSERVED RACE DATA ${observations} / ${scheduled} · MISSING OBSERVATIONS ${missing} · HISTORICAL DATA ${historical} · ${futureContext}`;
+}
+function seasonLabel(context = {}) {
+  if (context.calendar_status === 'UNAVAILABLE' || context.state === 'UNAVAILABLE') return `${context.season || ''} · CALENDAR UNAVAILABLE`.trim();
+  const calendar = context.calendar_status || (context.state === 'SEASON COMPLETE' ? 'COMPLETE' : 'IN PROGRESS');
+  const data = Number(context.missing_race_observations || 0) > 0 ? 'DATA INCOMPLETE' : 'DATA COMPLETE';
+  return `${context.season || ''} · CALENDAR ${calendar} · ${data}`.trim();
 }
 function setError(message) {
   let current = message || '';
@@ -76,16 +177,23 @@ function setBusy(busy) {
   state.predictionBusy = Boolean(busy);
   const button = $('#predict-button');
   updatePredictionControls();
-  button.querySelector('span:last-child').textContent = busy ? 'SCORING FEASIBLE STRATEGIES…' : 'PREDICT PIT STRATEGY';
+  button.querySelector('span:last-child').textContent = busy
+    ? (state.predictionState === 'COMPLETED' && state.hasActualLapData ? 'READING RECORDED RACE DATA…' : 'SCORING FEASIBLE STRATEGIES…')
+    : (state.predictionState === 'COMPLETED' && state.hasActualLapData ? 'VIEW HISTORICAL STRATEGY' : 'PREDICT PIT STRATEGY');
   $('#analysis-status').hidden = !busy;
-  $('#analysis-status').textContent = busy ? 'Loading the cutoff-safe bundle and evaluating legal tyre plans…' : '';
-  if (busy) setText('#prediction-empty-note', 'The selected driver is set. The offline bundle is evaluating feasible plans against the event cutoff.');
+  $('#analysis-status').textContent = busy
+    ? (state.predictionState === 'COMPLETED' && state.hasActualLapData ? 'Reading actual lap, tyre-stint and pit-stop observations for this completed race…' : 'Loading the cutoff-safe bundle and evaluating legal tyre plans…')
+    : '';
+  if (busy) setText('#prediction-empty-note', state.predictionState === 'COMPLETED' && state.hasActualLapData
+    ? 'Reconstructing the selected driver’s actual tyre stints and pit stops from recorded race laps.'
+    : 'The selected driver is set. The offline bundle is evaluating feasible plans against the event cutoff.');
 }
 
 function predictionLockMessage() {
   if (state.predictionState === 'IN_PROGRESS') return 'RACE IN PROGRESS — PRE-RACE PREDICTION LOCKED';
-  if (state.predictionState === 'COMPLETED') return 'RACE COMPLETED — PRE-RACE MODE CLOSED';
-  if (!['UPCOMING', 'PRE_RACE'].includes(state.predictionState)) return 'EVENT STATE UNAVAILABLE — REFRESH EVENT CONTEXT';
+  if (state.predictionState === 'COMPLETED' && state.hasActualLapData) return 'HISTORICAL RACE — SELECT A PARTICIPATING DRIVER TO VIEW THE RECORDED STRATEGY';
+  if (state.predictionState === 'COMPLETED' && !state.hasActualLapData && state.modelBundleStatus === 'READY') return 'NO ACTUAL LAP FEED · CUTOFF-SAFE RETROSPECTIVE PREDICTION IS AVAILABLE';
+  if (!['UPCOMING', 'PRE_RACE', 'COMPLETED'].includes(state.predictionState)) return 'EVENT STATE UNAVAILABLE — REFRESH EVENT CONTEXT';
   if (state.modelBundleStatus === 'READY') return 'CUTOFF-SAFE MODEL READY · PREDICTION AVAILABLE';
   if (state.modelBundleStatus === 'BUILDING') return 'MODEL UPDATE IN PROGRESS';
   if (state.modelBundleStatus === 'FAILED') return `MODEL BUNDLE BUILD FAILED · ${state.context?.model_bundle?.reason || 'Build reason unavailable.'}`;
@@ -102,46 +210,72 @@ function predictionLockMessage() {
 }
 
 function updatePredictionControls() {
-  const phaseLocked = ['IN_PROGRESS', 'COMPLETED'].includes(state.predictionState);
-  const validDriver = state.drivers.some((row) => String(row.driver_code).toUpperCase() === String(state.driver || '').toUpperCase());
+  const historicalMode = state.predictionState === 'COMPLETED' && state.hasActualLapData;
+  setText('#strategy-runner-title', historicalMode ? 'Historical race analysis is ready' : 'Race analysis is ready');
+  setText('#result-section-index', historicalMode ? '02 / HISTORICAL STRATEGY' : '02 / PRE-RACE STRATEGY');
+  const inProgress = state.predictionState === 'IN_PROGRESS';
+  const selectedDriver = state.drivers.find((row) => String(row.driver_code).toUpperCase() === String(state.driver || '').toUpperCase());
+  const validDriver = Boolean(selectedDriver);
+  const driverPredictionEligible = selectedDriver?.prediction_eligible !== false;
+  const driverEligibilityReason = selectedDriver?.prediction_eligibility_reason
+    || 'This driver has no historical Formula 1 lap data before the selected race cutoff.';
+  const validDistance = Number(state.event?.race_laps) > 0;
   const stateKnown = ['UPCOMING', 'PRE_RACE', 'IN_PROGRESS', 'COMPLETED'].includes(state.predictionState);
   const button = $('#predict-button');
-  if (button) button.disabled = Boolean(state.predictionBusy || !state.event || !stateKnown || phaseLocked || state.modelBundleStatus !== 'READY' || !validDriver);
+  if (button) {
+    if (historicalMode) {
+      // Historical strategy reconstruction reads the selected driver's actual
+      // event laps. It does not require a future/pre-race model bundle.
+      button.disabled = Boolean(state.predictionBusy || !state.event || !validDriver);
+      button.querySelector('span:last-child').textContent = state.predictionBusy ? 'READING RECORDED RACE DATA…' : 'VIEW HISTORICAL STRATEGY';
+    } else {
+      button.disabled = Boolean(state.predictionBusy || !state.event || !stateKnown || inProgress || state.modelBundleStatus !== 'READY' || !validDriver || !driverPredictionEligible || !validDistance);
+      button.querySelector('span:last-child').textContent = state.predictionBusy ? 'SCORING FEASIBLE STRATEGIES…' : 'PREDICT PIT STRATEGY';
+    }
+  }
 
   const status = $('#focus-model-status');
   if (status) {
-    const text = phaseLocked
-      ? (state.predictionState === 'IN_PROGRESS' ? 'RACE IN PROGRESS' : 'RACE COMPLETED')
-      : state.modelBundleStatus === 'READY' ? 'READY · OFFLINE BUNDLE'
-        : state.modelBundleStatus === 'BUILDING' ? 'BUILDING · MODEL UPDATE IN PROGRESS'
-          : state.modelBundleStatus === 'FAILED' ? 'MODEL BUNDLE BUILD FAILED'
-            : state.modelBundleStatus === 'NOT_REQUIRED' ? 'NOT REQUIRED'
-        : state.modelBundleStatus === 'STALE' ? 'STALE · OFFLINE BUNDLE'
-          : state.modelBundleStatus === 'MISSING' ? 'BUNDLE UNAVAILABLE' : 'CHECKING BUNDLE';
+    const text = historicalMode ? 'HISTORICAL DATA · ACTUAL STRATEGY AVAILABLE'
+      : inProgress ? 'RACE IN PROGRESS'
+        : state.modelBundleStatus === 'READY' ? 'READY · OFFLINE BUNDLE'
+          : state.modelBundleStatus === 'BUILDING' ? 'BUILDING · MODEL UPDATE IN PROGRESS'
+            : state.modelBundleStatus === 'FAILED' ? 'MODEL BUNDLE BUILD FAILED'
+              : state.modelBundleStatus === 'NOT_REQUIRED' ? 'NOT REQUIRED'
+                : state.modelBundleStatus === 'STALE' ? 'STALE · OFFLINE BUNDLE'
+                  : state.modelBundleStatus === 'MISSING' ? 'BUNDLE UNAVAILABLE' : 'CHECKING BUNDLE';
     status.textContent = text;
-    status.className = phaseLocked ? 'model-locked' : state.modelBundleStatus === 'READY' ? 'model-ready' : 'model-missing';
+    status.className = historicalMode ? 'model-ready' : (inProgress ? 'model-locked' : state.modelBundleStatus === 'READY' ? 'model-ready' : 'model-missing');
   }
-  const message = predictionLockMessage();
+  const message = historicalMode
+    ? (validDriver ? 'Completed race selected. View this driver’s recorded tyre stints and pit stops from the actual event.' : 'Choose a driver who participated in this completed race.')
+    : validDriver && !driverPredictionEligible ? driverEligibilityReason : predictionLockMessage();
   setText('#prediction-availability', message);
   const note = $('#prediction-availability');
-  if (note) note.className = `console-note prediction-availability ${phaseLocked ? 'locked' : state.modelBundleStatus === 'READY' ? 'ready' : 'missing'}`;
+  if (note) note.className = `console-note prediction-availability ${historicalMode ? 'ready' : inProgress ? 'locked' : state.modelBundleStatus === 'READY' ? 'ready' : 'missing'}`;
   const lockedState = $('.locked-state');
-  if (lockedState) lockedState.textContent = phaseLocked ? message : state.modelBundleStatus === 'READY' ? (validDriver ? 'READY TO RUN · PREDICTION IS MANUAL' : 'DRIVER SELECTION REQUIRED') : message;
+  if (lockedState) lockedState.textContent = historicalMode
+    ? (validDriver ? 'HISTORICAL STRATEGY READY · VIEW ACTUAL RACE DATA' : 'HISTORICAL DRIVER SELECTION REQUIRED')
+    : inProgress ? message : state.modelBundleStatus === 'READY' ? (validDriver ? 'READY TO RUN · PREDICTION IS MANUAL' : 'DRIVER SELECTION REQUIRED') : message;
   if (!state.predictionBusy) {
-    const emptyNote = phaseLocked ? message
-      : state.modelBundleStatus !== 'READY' ? message
-        : validDriver ? 'Driver context is loaded. Start a prediction only when you press the strategy button.'
-          : 'Circuit analysis is ready. Select a valid driver profile to enable pre-race prediction.';
+    const emptyNote = historicalMode ? message
+      : inProgress ? message
+        : state.modelBundleStatus !== 'READY' ? message
+          : !validDistance ? 'Race distance is unavailable from official or defensible historical sources.'
+            : validDriver && !driverPredictionEligible ? driverEligibilityReason
+              : validDriver ? 'Driver context is loaded. Start a prediction only when you press the strategy button.'
+                : 'Circuit analysis is ready. Select a valid driver profile to enable pre-race prediction.';
     setText('#prediction-empty-note', emptyNote);
   }
   const bundle = state.context?.model_bundle || {};
-  const bundleStatus = state.modelBundleStatus === 'READY' ? `READY · ${bundle.cutoff_utc || 'CUTOFF-SAFE'}`
-    : state.modelBundleStatus === 'BUILDING' ? 'BUILDING · MODEL UPDATE IN PROGRESS'
-      : state.modelBundleStatus === 'FAILED' ? `FAILED · ${bundle.reason || 'Build reason unavailable.'}`
-        : state.modelBundleStatus === 'NOT_REQUIRED' ? 'NOT REQUIRED · PRE-RACE MODE CLOSED'
-    : state.modelBundleStatus === 'STALE' ? `STALE · ${bundle.instruction || 'offline rebuild required'}`
-      : state.modelBundleStatus === 'MISSING' ? `BUNDLE UNAVAILABLE · ${bundle.instruction || 'offline build command unavailable'}`
-        : 'Checking bundle status';
+  const bundleStatus = historicalMode ? 'HISTORICAL VIEW · RECORDED EVENT DATA'
+    : state.modelBundleStatus === 'READY' ? `READY · ${bundle.cutoff_utc || 'CUTOFF-SAFE'}`
+      : state.modelBundleStatus === 'BUILDING' ? 'BUILDING · MODEL UPDATE IN PROGRESS'
+        : state.modelBundleStatus === 'FAILED' ? `FAILED · ${bundle.reason || 'Build reason unavailable.'}`
+          : state.modelBundleStatus === 'NOT_REQUIRED' ? 'NOT REQUIRED · PRE-RACE MODE CLOSED'
+            : state.modelBundleStatus === 'STALE' ? `STALE · ${bundle.instruction || 'offline rebuild required'}`
+              : state.modelBundleStatus === 'MISSING' ? `BUNDLE UNAVAILABLE · ${bundle.instruction || 'offline build command unavailable'}`
+                : 'Checking bundle status';
   setText('#bundle-status', bundleStatus);
 }
 
@@ -233,7 +367,33 @@ async function loadHome() {
   renderModelMetrics(state.metrics || {});
   renderQuality(state.quality || {});
   await loadRaceSeasons(Number(focus.event?.season || state.activeSeason || state.seasons[0] || 0), focus.event?.event_id);
-  await loadHistoricalSeasons();
+  await loadDataCenter();
+}
+
+async function loadDataCenter() {
+  const root = $('#data-center-grid');
+  if (!root) return;
+  try {
+    const season = state.event?.season || state.seasonContext?.season || state.activeSeason || '';
+    const data = await api(`/api/data-center${season ? `?season=${encodeURIComponent(season)}` : ''}`);
+    const coverage = data.season_coverage || {}, model = data.model || {}, live = data.live_data || {};
+    const rows = [
+      ['DATABASE', data.database || 'Unknown'],
+      ['LAST SUCCESSFUL SYNC', data.last_successful_sync ? fmtDate(data.last_successful_sync) : 'Not recorded'],
+      ['SEASON COVERAGE', coverage.scheduled_races == null ? 'Unavailable' : `${count(coverage.races_with_observed_laps)} / ${count(coverage.scheduled_races)} races observed`],
+      ['MISSING RACE DATA', count(coverage.races_missing_lap_observations)],
+      ['INGESTION FAILURES / PARTIALS', count(data.ingestion_failures_or_partials)],
+      ['MODEL VERSION', model.version || 'Not registered'],
+      ['LAST PREDICTION EVALUATION', data.last_prediction_evaluation ? fmtDate(data.last_prediction_evaluation) : 'Not evaluated'],
+      ['LIVE SOURCE', live.status || 'Unavailable'],
+    ];
+    root.replaceChildren();
+    rows.forEach(([label, value]) => { const item = document.createElement('div'); item.className = 'quality-metric'; const name = document.createElement('span'); name.textContent = label; const amount = document.createElement('b'); amount.textContent = value; item.append(name, amount); root.append(item); });
+    $('#data-center-status').textContent = 'LOCAL STATUS';
+  } catch {
+    $('#data-center-status').textContent = 'UNAVAILABLE';
+    root.textContent = 'Operational status could not be loaded.';
+  }
 }
 
 async function loadRaceSeasons(preferredSeason, preferredEventId = null) {
@@ -241,7 +401,7 @@ async function loadRaceSeasons(preferredSeason, preferredEventId = null) {
   select.innerHTML = '';
   state.seasons.forEach((year) => {
     const seasonState = state.seasonStates.find((item) => Number(item.season) === Number(year));
-    setOption(select, year, seasonState ? `${year} · ${seasonState.state}` : String(year));
+    setOption(select, year, seasonState ? seasonLabel(seasonState) : String(year));
   });
   select.disabled = !state.seasons.length;
   const chosen = state.seasons.includes(Number(preferredSeason)) ? Number(preferredSeason) : (state.seasons[0] || '');
@@ -249,7 +409,7 @@ async function loadRaceSeasons(preferredSeason, preferredEventId = null) {
   const chosenState = state.seasonStates.find((item) => Number(item.season) === Number(chosen));
   state.seasonContext = chosenState || null;
   setText('#season-context', chosenState?.state === 'PRE-SEASON' ? `${chosen} PRE-SEASON PREVIEW`
-    : chosenState?.state || (chosen ? `${chosen} SEASON CALENDAR` : 'SEASON CALENDAR'));
+    : chosenState ? seasonLabel(chosenState) : (chosen ? `${chosen} SEASON CALENDAR` : 'SEASON CALENDAR'));
   await loadRaceOptions(chosen, preferredEventId);
 }
 
@@ -259,41 +419,45 @@ async function loadRaceOptions(season, preferredEventId = null) {
   select.innerHTML = '';
   state.raceOptions = [];
   if (!season) { setOption(select, '', 'No calendar available'); select.disabled = true; return; }
-  setOption(select, '', 'Loading current and upcoming races…');
+  setOption(select, '', 'Loading season races…');
   select.disabled = true;
-  setText('#race-selector-note', `Loading the ${season} current/upcoming schedule…`);
+  setText('#race-selector-note', `Loading all available ${season} season races…`);
   try {
-    const data = await api(`/api/events?season=${encodeURIComponent(season)}&status=available`);
+    const data = await api(`/api/events?season=${encodeURIComponent(season)}&status=all`);
     if (requestId !== state.raceOptionsRequest) return;
     state.seasonContext = data.season_context || state.seasonContext;
-    const seasonLabel = state.seasonContext?.label || state.seasonContext?.state || `${season} SEASON CALENDAR`;
-    setText('#season-context', seasonLabel);
+    const label = state.seasonContext?.label || (state.seasonContext ? seasonLabel(state.seasonContext) : `${season} SEASON CALENDAR`);
+    setText('#season-context', label);
     state.raceOptions = data.events || [];
     select.innerHTML = '';
     if (!state.raceOptions.length) {
-      setOption(select, '', 'No current or upcoming races recorded');
-      setText('#race-selector-note', state.seasonContext?.state === 'SEASON COMPLETE'
-        ? `${season} SEASON COMPLETE · No later race is listed in this calendar.`
+      setOption(select, '', 'No races recorded for this season');
+      setText('#race-selector-note', state.seasonContext?.calendar_status === 'COMPLETE'
+        ? `${seasonDataSummary(state.seasonContext)} · No later race is listed in this calendar.`
         : `${seasonDataSummary(state.seasonContext)}. ${state.seasonContext?.message || `The local calendar has no current or upcoming race in ${season}. No event entries are fabricated.`}`);
       select.disabled = true;
       clearSelectedRace(season, state.seasonContext);
       updatePresetButtons();
       return;
     }
-    setOption(select, '', 'Choose a current / upcoming race');
+    setOption(select, '', 'Choose a race from this season');
     state.raceOptions.forEach((event) => setOption(
       select, event.event_id,
-      `R${String(event.round || '—').padStart(2, '0')} · ${event.race} · ${event.circuit || 'circuit unavailable'} · ${fmtDate(event.event_date)} · ${event.data_kind || 'CALENDAR DATA'}`,
+      `R${String(event.round || '—').padStart(2, '0')} · ${event.race} · ${event.circuit || 'circuit unavailable'} · ${fmtDate(event.event_date)} · ${event.event_status || 'SCHEDULED'} · ${event.data_kind || 'CALENDAR DATA'}`,
     ));
     select.disabled = false;
     const dataStateNote = state.seasonContext?.message ? ` ${state.seasonContext.message}` : '';
     setText('#race-selector-note', `${state.raceOptions.length} calendar events from the ${season} schedule. ${seasonDataSummary(state.seasonContext)}.${dataStateNote}`);
     const selected = state.raceOptions.find((event) => event.event_id === preferredEventId)
       || state.raceOptions.find((event) => event.event_status === 'CURRENT')
-      || state.raceOptions.find((event) => event.event_status === 'UPCOMING');
+      || state.raceOptions.find((event) => event.event_status === 'UPCOMING')
+      || [...state.raceOptions].reverse().find((event) => event.event_status === 'COMPLETED')
+      || state.raceOptions[0];
     if (selected) {
       select.value = selected.event_id;
-      await selectRace(selected.event_id, { preset: selected.event_status === 'CURRENT' ? 'current' : 'next' });
+      const preset = selected.event_status === 'CURRENT' ? 'current'
+        : selected.event_status === 'UPCOMING' ? 'next' : 'choose';
+      await selectRace(selected.event_id, { preset });
     }
     updatePresetButtons();
   } catch (error) {
@@ -301,31 +465,34 @@ async function loadRaceOptions(season, preferredEventId = null) {
     select.innerHTML = '';
     setOption(select, '', 'Calendar unavailable');
     select.disabled = true;
-    setText('#race-selector-note', cleanError(error, 'Could not load current/upcoming race options.'));
+    setText('#race-selector-note', cleanError(error, 'Could not load season race options.'));
   }
 }
 
 function clearSelectedRace(season, seasonContext = null) {
   state.eventRequest += 1;
-  state.event = null; state.context = null; state.driver = null; state.drivers = []; state.lastPrediction = null;
+  state.event = null; state.context = null; state.driver = null; state.drivers = []; state.driverSelectionType = 'confirmed'; state.seasonLineupConfirmed = false; state.hasActualLapData = false; state.lastPrediction = null;
   state.modelBundleAvailable = false; state.modelBundleStatus = 'UNKNOWN'; state.driverSelectionConfirmed = false; state.predictionState = 'UNKNOWN'; state.activePreset = 'choose';
   stopEventStatePolling();
   $('#results').hidden = true; $('#prediction-empty').hidden = false;
   setError(''); setBusy(false);
-  const complete = seasonContext?.state === 'SEASON COMPLETE';
-  setText('#focus-label', seasonContext?.label || (complete ? 'SEASON COMPLETE' : 'SELECT A RACE'));
-  setText('#focus-title', complete ? `${season} SEASON COMPLETE` : seasonContext?.label || `No current or upcoming race in ${season}`);
-  setText('#focus-track', seasonContext?.message || (complete ? 'The published calendar has no later race.' : 'Choose a season that has a published event in the local calendar.'));
+  const complete = seasonContext?.calendar_status === 'COMPLETE';
+  setText('#focus-label', seasonContext?.label || (complete ? 'CALENDAR COMPLETE' : 'SELECT A RACE'));
+  setText('#focus-title', complete ? `${season} CALENDAR ${seasonContext?.state === 'SEASON COMPLETE' ? 'AND DATA COMPLETE' : 'COMPLETE · DATA INCOMPLETE'}` : seasonContext?.label || `No current or upcoming race in ${season}`);
+  setText('#focus-track', `${seasonDataSummary(seasonContext)}. ${seasonContext?.message || (complete ? 'The published calendar has no later race.' : 'Choose a season that has a published event in the local calendar.')}`);
   setText('#focus-official-name', ''); setText('#focus-round', `${season} SEASON`);
   setText('#focus-status', complete ? 'SEASON COMPLETE' : seasonContext?.state || 'NO EVENT SELECTED'); $('#focus-status').className = 'status-pill';
   setText('#focus-date', '—'); setText('#focus-weekend', 'Event context unavailable');
+  setText('#race-distance-note', '');
   setText('#focus-race-laps', '—'); setText('#focus-model-status', 'NOT APPLICABLE');
   setText('#data-updated', 'No event selected');
   const map = $('#track-map'); map.removeAttribute('src'); map.hidden = true; $('#track-map-fallback').hidden = false;
   setText('#track-map-title', 'CIRCUIT'); setText('#track-map-meta', 'No event selected');
   $('#driver-select').innerHTML = ''; setOption($('#driver-select'), '', 'Select a race first'); $('#driver-select').disabled = true;
   setText('#driver-meta', 'Choose an event to load source-backed driver context.');
-  setText('#driver-entry-status', 'ENTRY NOT SELECTED'); setText('#focus-driver-note', ''); resetDriverCard();
+  setText('#driver-entry-status', 'ENTRY NOT SELECTED'); setText('#focus-driver-note', ''); state.seasonLineupSource = null;
+  const rosterSourceLink = $('#driver-roster-source'); if (rosterSourceLink) { rosterSourceLink.hidden = true; rosterSourceLink.removeAttribute('href'); }
+  resetDriverCard();
   setText('#prediction-availability', 'Select an event to check whether pre-race prediction is available.');
   $('#predict-button').disabled = true;
   setText('#track-analysis-status', 'NO EVENT SELECTED'); $('#track-analysis-status').className = 'status-pill';
@@ -376,7 +543,11 @@ function renderFocus(data) {
   const seasonContext = data.season_context || event.season_context || state.seasonContext || {};
   state.seasonContext = seasonContext;
   state.event = event; state.driver = null; state.drivers = data.drivers || [];
+  state.hasActualLapData = Boolean(data.has_actual_lap_data);
+  state.driverSelectionType = data.driver_selection?.type === 'observed_participants'
+    ? 'confirmed' : (data.driver_selection?.type || 'confirmed');
   state.driverSelectionConfirmed = Boolean(data.driver_selection?.confirmed);
+  state.seasonLineupConfirmed = Boolean(data.driver_selection?.season_lineup_confirmed);
   setModelBundleStatus(data.model_bundle || {});
   state.predictionState = String(data.prediction_state?.state || 'UNKNOWN').toUpperCase();
   const status = String(event.event_status || data.race_status || '').toUpperCase();
@@ -385,7 +556,7 @@ function renderFocus(data) {
   const statusLabel = state.predictionState === 'IN_PROGRESS' ? 'RACE IN PROGRESS'
     : state.predictionState === 'COMPLETED' ? 'RACE COMPLETED'
       : current ? 'CURRENT RACE' : status === 'COMPLETED' ? 'RACE COMPLETED' : seasonState === 'PRE-SEASON' ? 'PRE-SEASON' : 'UPCOMING';
-  setText('#season-context', seasonContext.label || (seasonState === 'PRE-SEASON' ? `${event.season} PRE-SEASON PREVIEW` : `${event.season} ${seasonState}`));
+  setText('#season-context', seasonContext.label || (seasonState === 'PRE-SEASON' ? `${event.season} PRE-SEASON PREVIEW` : seasonLabel(seasonContext)));
   setText('#focus-round', `ROUND ${String(event.round || '—').padStart(2, '0')} · ${event.season || '—'}`);
   setText('#focus-status', statusLabel);
   $('#focus-status').className = `status-pill ${current ? 'current' : status === 'COMPLETED' ? 'completed' : 'upcoming'}`;
@@ -397,27 +568,66 @@ function renderFocus(data) {
   setText('#focus-track', [event.circuit, event.location, event.country].filter(Boolean).join(' · ') || 'Circuit metadata unavailable');
   setText('#focus-official-name', event.official_event_name || '');
   setText('#focus-date', fmtDate(event.event_date));
+  const distance = numeric(event.race_laps);
+  const estimatedDistance = String(event.race_distance_status || '').toUpperCase() === 'ESTIMATED';
+  const distanceUncertainty = event.race_distance_uncertainty || {};
+  setText('#race-distance-note', estimatedDistance
+    ? `ESTIMATED DISTANCE · ${event.race_distance_source || 'historical same-event source'} · ${count(event.race_distance_sample_size)} historical races · ${event.race_distance_confidence || 'confidence unavailable'} confidence${distanceUncertainty.observed_min_laps && distanceUncertainty.observed_max_laps ? ` · observed range ${count(distanceUncertainty.observed_min_laps)}–${count(distanceUncertainty.observed_max_laps)} laps` : ''}`
+    : distance ? `Race distance source · ${event.race_distance_source || 'source metadata'}` : 'Race distance unavailable');
   setText('#focus-weekend', `${seasonState === 'PRE-SEASON' ? 'PRE-SEASON' : statusLabel} · ROUND ${event.round ?? '—'}`);
-  setText('#focus-race-laps', event.race_laps ? `${count(event.race_laps)} LAPS` : 'NOT IN SOURCE');
+  setText('#focus-race-laps', distance ? `${count(distance)} LAPS${estimatedDistance ? ' · ESTIMATE' : ''}` : 'NOT IN SOURCE');
   setText('#data-updated', `LOCAL DATA UPDATED · ${data.historical_data_updated_at_utc ? fmtDate(data.historical_data_updated_at_utc) : 'TIMESTAMP UNAVAILABLE'}`);
   const track = data.track || {};
   setText('#track-map-title', String(track.circuit || event.circuit || 'CIRCUIT').toUpperCase());
   const details = [track.country, numeric(track.length_km) != null ? `${numeric(track.length_km)} km` : null,
     numeric(track.turns) != null ? `${count(track.turns)} turns` : null,
-    event.race_laps ? `${count(event.race_laps)} laps` : null].filter(Boolean);
+    distance ? `${count(distance)} laps${estimatedDistance ? ' · estimated' : ''}` : null].filter(Boolean);
   setText('#track-map-meta', details.join(' · ') || 'Track length and turns not supplied');
-  const map = $('#track-map'), fallback = $('#track-map-fallback');
-  map.onload = () => { map.hidden = false; fallback.hidden = true; };
-  map.onerror = () => { map.hidden = true; fallback.hidden = false; };
-  if (track.url) { map.src = track.url; } else { map.removeAttribute('src'); map.hidden = true; fallback.hidden = false; }
+  renderTrackMap(track, event);
   $('#driver-select').innerHTML = '';
-  setOption($('#driver-select'), '', state.drivers.length ? 'Choose driver profile' : 'No eligible prior driver history');
-  state.drivers.forEach((driver) => setOption($('#driver-select'), driver.driver_code,
-    `${driver.driver_name || driver.driver_code} · ${driver.driver_code}${driver.team ? ` · ${driver.team}` : ''}`));
+  const seasonRoster = state.driverSelectionType === 'season_roster';
+  const noObservedRaceData = state.predictionState === 'COMPLETED' && !state.drivers.length;
+  setOption($('#driver-select'), '', state.drivers.length
+    ? (seasonRoster ? `Choose ${state.seasonLineupConfirmed ? 'confirmed' : 'last observed'} ${event.season} season driver` : 'Choose observed event participant')
+    : noObservedRaceData ? 'No race-lap data imported for this event' : 'Confirmed entries unavailable');
+  state.drivers.forEach((driver) => {
+    const eligibility = driver.prediction_eligible === false ? ' · NO USABLE HISTORY'
+      : driver.prediction_history_source === 'team_proxy' ? ' · TEAM HISTORY PROXY' : '';
+    setOption($('#driver-select'), driver.driver_code,
+      `${driver.driver_name || driver.driver_code} · ${driver.driver_code}${driver.team ? ` · ${driver.team}` : ''}${eligibility}`);
+  });
   $('#driver-select').disabled = !state.drivers.length;
-  setText('#driver-meta', state.driverSelectionConfirmed ? `${state.drivers.length} observed event participants` : `${state.drivers.length} historical profiles · entry unconfirmed`);
-  setText('#driver-entry-status', state.driverSelectionConfirmed ? 'OBSERVED EVENT ENTRY' : 'CURRENT EVENT ENTRY UNCONFIRMED');
-  setText('#focus-driver-note', state.driverSelectionConfirmed ? 'Source-backed event participation' : 'Historical driver context only; no future entry is inferred.');
+  const lineupSource = data.driver_selection?.season_lineup_source || {};
+  state.seasonLineupSource = seasonRoster ? lineupSource : null;
+  const lineupSourceNote = seasonRoster
+    ? `Source: ${lineupSource.name || 'season lineup source'} · published ${String(lineupSource.published_at || 'date unavailable').slice(0, 10)} · verified ${lineupSource.verified_at || 'date unavailable'}.`
+    : '';
+  const lineupSourceLink = $('#driver-roster-source');
+  if (lineupSourceLink) {
+    const sourceUrl = String(lineupSource.url || '');
+    let safeSourceUrl = false;
+    try { safeSourceUrl = new URL(sourceUrl).protocol === 'https:'; } catch { safeSourceUrl = false; }
+    lineupSourceLink.hidden = !(seasonRoster && safeSourceUrl);
+    if (seasonRoster && safeSourceUrl) lineupSourceLink.href = sourceUrl;
+    else lineupSourceLink.removeAttribute('href');
+  }
+  const selectionMessage = data.driver_selection?.message || '';
+  setText('#driver-meta', seasonRoster
+    ? `${state.drivers.length} ${state.seasonLineupConfirmed ? 'confirmed' : 'last observed'} ${event.season} season drivers · event-specific entries ${state.seasonLineupConfirmed ? 'not separately published' : 'not verified'}`
+    : state.driverSelectionConfirmed ? `${state.drivers.length} observed event participants`
+      : noObservedRaceData ? 'Race calendar is present, but this event has no imported lap observations yet.'
+        : (selectionMessage || 'No confirmed event entry list is available.'));
+  setText('#driver-entry-status', seasonRoster
+    ? (state.seasonLineupConfirmed ? 'CONFIRMED SEASON LINEUP · EVENT ENTRY PENDING' : 'LAST OBSERVED SEASON ENTRY · NOT VERIFIED')
+    : state.driverSelectionConfirmed ? 'OBSERVED EVENT ENTRY'
+      : noObservedRaceData ? 'RACE DATA NOT IMPORTED' : 'CONFIRMED ENTRIES UNAVAILABLE');
+  setText('#focus-driver-note', seasonRoster
+    ? (state.seasonLineupConfirmed
+      ? `These drivers have confirmed seats for this season. Individual race starting entries may still be updated before the event. ${lineupSourceNote}`
+      : `This event has no imported participant feed. Drivers are carried forward from the last observed entry list in the same season; the selected event entry is not independently verified.`)
+    : state.driverSelectionConfirmed ? 'Source-backed event participation'
+      : noObservedRaceData ? 'Actual historical tyre strategy requires imported race-lap observations. Run the local data repair/sync command to fetch missing completed races where FastF1 provides them.'
+        : 'Historical profiles are available separately for exploratory analysis only.');
   $('#predict-button').disabled = true;
   resetDriverCard();
   setText('#training-cutoff', data.model_bundle?.cutoff_utc || 'Set when prediction runs');
@@ -442,7 +652,9 @@ function resetDriverCard() {
   setText('#driver-number', '—');
   setText('#driver-name', 'Select a driver');
   setText('#driver-team', 'Track analysis is ready without a driver');
-  setText('#driver-entry-status', state.driverSelectionConfirmed ? 'OBSERVED EVENT ENTRY' : 'CURRENT EVENT ENTRY UNCONFIRMED');
+  setText('#driver-entry-status', state.driverSelectionType === 'season_roster'
+    ? (state.seasonLineupConfirmed ? `CONFIRMED ${state.event?.season || ''} SEASON LINEUP` : 'LAST OBSERVED SEASON ENTRY · NOT VERIFIED')
+    : state.driverSelectionConfirmed ? 'OBSERVED EVENT ENTRY' : 'CURRENT EVENT ENTRY UNCONFIRMED');
 }
 
 function updateDriverCard() {
@@ -457,10 +669,40 @@ function updateDriverCard() {
   setText('#driver-number', number);
   setText('#driver-name', String(driver.driver_name || driver.driver_code).toUpperCase());
   setText('#driver-team', String(driver.team || 'Team not recorded').toUpperCase());
-  const confirmed = Boolean(state.driverSelectionConfirmed || state.event?.event_status === 'COMPLETED' || driver.event_id === state.event?.event_id);
-  setText('#driver-meta', confirmed ? `Observed event entry · ${driver.driver_code}` : `Historical driver profile · ${driver.driver_code}`);
-  setText('#driver-entry-status', confirmed ? 'OBSERVED EVENT ENTRY' : 'CURRENT EVENT ENTRY UNCONFIRMED');
-  setText('#focus-driver-note', confirmed ? 'Participation is source-backed for this event.' : 'Historical driver context only; current event participation is unconfirmed.');
+  const confirmed = state.driverSelectionType === 'confirmed'
+    && Boolean(state.driverSelectionConfirmed || driver.event_id === state.event?.event_id);
+  const seasonRoster = state.driverSelectionType === 'season_roster';
+  const sourceLink = $('#driver-roster-source');
+  if (sourceLink) {
+    const sourceUrl = String(state.seasonLineupSource?.url || '');
+    let safeSourceUrl = false;
+    try { safeSourceUrl = new URL(sourceUrl).protocol === 'https:'; } catch { safeSourceUrl = false; }
+    sourceLink.hidden = !(seasonRoster && safeSourceUrl);
+    if (seasonRoster && safeSourceUrl) sourceLink.href = sourceUrl;
+    else sourceLink.removeAttribute('href');
+  }
+  const predictionNote = driver.prediction_history_source === 'team_proxy'
+    ? 'No personal F1 lap history exists yet; this prediction uses prior same-team/teammate lap data as a rookie proxy, so confidence is reduced.'
+    : driver.prediction_eligible === false
+      ? `NO PRIOR F1 LAP HISTORY · ${driver.prediction_eligibility_reason || 'No historical Formula 1 lap data is available for this driver.'}`
+      : 'Historical lap data is available for strategy analysis.';
+  if (seasonRoster) {
+    const source = state.seasonLineupSource || {};
+    const sourceNote = state.seasonLineupConfirmed
+      ? `Source: ${source.name || 'season lineup source'} · published ${String(source.published_at || 'date unavailable').slice(0, 10)} · verified ${source.verified_at || 'date unavailable'}.`
+      : 'Driver list is taken from the last observed entry list in this season; this selected race entry is not independently verified.';
+    const numberNote = driver.driver_number
+      ? `Number shown is last observed from ${driver.driver_number_source || 'historical timing data'}; it is not an event-entry confirmation.`
+      : 'No Formula 1 timing number is available in the imported history yet.';
+    setText('#driver-meta', `${state.seasonLineupConfirmed ? 'Confirmed' : 'Last observed'} ${state.event?.season} season lineup · ${driver.driver_code}`);
+    setText('#driver-entry-status', state.seasonLineupConfirmed
+      ? 'SEASON LINEUP CONFIRMED · EVENT ENTRY PENDING' : 'LAST OBSERVED SEASON ENTRY · NOT VERIFIED');
+    setText('#focus-driver-note', `The season seat is confirmed; this is not an event-specific starting entry. ${predictionNote} ${numberNote} ${sourceNote}`);
+  } else {
+    setText('#driver-meta', confirmed ? `Observed event entry · ${driver.driver_code}` : `Driver entry not confirmed · ${driver.driver_code}`);
+    setText('#driver-entry-status', confirmed ? 'OBSERVED EVENT ENTRY' : 'ENTRY NOT CONFIRMED');
+    setText('#focus-driver-note', confirmed ? 'Participation is source-backed for this event.' : 'This profile is not a confirmed participant in this event.');
+  }
   updatePredictionControls();
 }
 
@@ -471,8 +713,8 @@ function renderCircuitAnalysis(data) {
   setText('#track-analysis-status', raceCount == null ? 'WAITING FOR EVENT' : (countUsed ? `${countUsed} RACE${countUsed === 1 ? '' : 'S'} IN SAMPLE` : 'NO LOCAL CIRCUIT RACES'));
   $('#track-analysis-status').className = `status-pill ${countUsed ? 'ready' : ''}`;
   setText('#track-analysis-subtitle', `${data.circuit || state.event?.circuit || 'Selected circuit'} · completed races are selected before the event cutoff`);
-  setText('#circuit-history-count', raceCount == null ? '— / 6' : `${countUsed} / 6`);
-  setText('#circuit-history-message', raceCount == null ? 'No event selected' : countUsed < 6 ? `ONLY ${countUsed} CIRCUIT RACE${countUsed === 1 ? '' : 'S'} AVAILABLE` : 'SIX MOST RECENT COMPLETED RACES');
+  setText('#circuit-history-count', raceCount == null ? '— / 5' : `${countUsed} / 5`);
+  setText('#circuit-history-message', raceCount == null ? 'No event selected' : countUsed < 5 ? `ONLY ${countUsed} CIRCUIT RACE${countUsed === 1 ? '' : 'S'} AVAILABLE` : 'FIVE MOST RECENT COMPLETED RACES');
   const years = coverage.race_years || [];
   const yearRoot = $('#circuit-history-years'); yearRoot.innerHTML = '';
   years.forEach((year) => { const chip = document.createElement('span'); chip.className = 'history-year'; chip.textContent = String(year); yearRoot.append(chip); });
@@ -727,7 +969,9 @@ async function loadWeather(refresh) {
   button.disabled = true; button.textContent = refresh ? 'REFRESHING…' : 'LOADING WEATHER…';
   setText('#weather-updated', 'LOADING WEATHER…');
   try {
-    const response = await api(`/api/weather/${encodeURIComponent(eventId)}${refresh ? '?refresh=1' : ''}`);
+    const isCompleted = String(state.event?.event_status || state.context?.event_status || '').toUpperCase() === 'COMPLETED';
+    const query = new URLSearchParams(); if (refresh) query.set('refresh', '1'); if (isCompleted) query.set('history', '1');
+    const response = await api(`/api/weather/${encodeURIComponent(eventId)}${query.size ? `?${query}` : ''}`);
     if (state.event?.event_id !== eventId) return;
     state.weather = response;
     renderWeather(response, response.retrieved_at_utc);
@@ -758,6 +1002,9 @@ function renderWeather(packet, retrievedAt) {
     coverage = `${hourly.length} hourly points${first && last ? ` · ${String(first).slice(11, 16)}–${String(last).slice(11, 16)}` : ''}`;
   } else if (!forecastReady && /outside.*horizon/i.test(String(forecast.reason || ''))) coverage = 'Outside provider horizon';
   else if (forecast.window) coverage = forecast.window;
+  const horizon = numeric(forecast.lead_days ?? forecast.forecast_horizon_days);
+  if (horizon != null) coverage += ` · horizon ${count(horizon)} days`;
+  else coverage += forecastReady ? ' · forecast available' : ' · forecast unavailable';
   setText('#forecast-coverage', coverage);
   const strip = $('#forecast-strip'); strip.innerHTML = '';
   if (forecastReady && hourly.length) {
@@ -775,15 +1022,17 @@ function renderWeather(packet, retrievedAt) {
     strip.append(note);
   }
   setText('#weather-historical', historical.available
-    ? `${count(historical.observations)} observations · ${numeric(historical.mean_temperature_c) == null ? 'temperature not supplied' : `${Number(historical.mean_temperature_c).toFixed(1)}°C mean`}${numeric(historical.total_rain_mm) == null ? '' : ` · ${Number(historical.total_rain_mm).toFixed(1)} mm rain`}`
-    : 'No stored observations for this event');
+    ? `${count(historical.observations ?? historical.observation_count)} ${historical.scope === 'circuit' ? 'circuit ' : ''}observations · ${numeric(historical.mean_temperature_c) == null ? 'temperature not supplied' : `${Number(historical.mean_temperature_c).toFixed(1)}°C mean`}${numeric(historical.total_rain_mm) == null ? '' : ` · ${Number(historical.total_rain_mm).toFixed(1)} mm rain`}`
+    : 'No stored historical observations for this circuit');
   const cache = packet?.cache_status || live.cache_status;
-  setText('#weather-updated', retrievedAt ? `UPDATED ${new Date(retrievedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}${cache ? ` · ${String(cache).toUpperCase()}` : ''}` : (currentReady || forecastReady ? 'SOURCE DATA READY' : 'DATA UNAVAILABLE'));
-  const unavailable = !currentReady && !forecastReady;
-  $('#weather-fallback').hidden = !unavailable;
-  setText('#weather-fallback', unavailable
-    ? 'WEATHER DATA UNAVAILABLE · Strategy analysis continues with the documented fallback assumptions.'
-    : (forecastReady ? (forecast.window || '') : 'Current conditions available; the race forecast is outside the provider window.'));
+  const source = forecast.source || live.source || packet?.source || 'source unavailable';
+  setText('#weather-updated', `${source}${retrievedAt ? ` · UPDATED ${new Date(retrievedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}${cache ? ` · ${String(cache).toUpperCase()}` : ''}`);
+  $('#weather-fallback').hidden = forecastReady && !forecast.historical_fallback_available;
+  setText('#weather-fallback', forecastReady
+    ? (forecast.window || `Forecast available from ${source}.`)
+    : forecast.historical_fallback_available
+      ? 'FORECAST NOT YET AVAILABLE · Historical weather at this circuit is used as a planning prior. The system will switch automatically when an event-date forecast is published.'
+      : `FORECAST UNAVAILABLE · Source ${source} · dry-baseline assumption applied; strategy analysis continues.`);
 }
 
 function selectRacePreset(preset) {
@@ -795,15 +1044,20 @@ function selectRacePreset(preset) {
 }
 
 async function runPrediction() {
-  const validDriver = state.drivers.some((row) => String(row.driver_code).toUpperCase() === String(state.driver || '').toUpperCase());
-  if (!state.event || !validDriver || !state.modelBundleAvailable || !['UPCOMING', 'PRE_RACE'].includes(state.predictionState)) {
+  if (state.predictionState === 'COMPLETED' && state.hasActualLapData) {
+    await runHistoricalStrategy();
+    return;
+  }
+  const selectedDriver = state.drivers.find((row) => String(row.driver_code).toUpperCase() === String(state.driver || '').toUpperCase());
+  const validDriver = Boolean(selectedDriver) && selectedDriver?.prediction_eligible !== false;
+  if (!state.event || !validDriver || !state.modelBundleAvailable || !['UPCOMING', 'PRE_RACE', 'COMPLETED'].includes(state.predictionState)) {
     updatePredictionControls();
     return;
   }
   setError(''); setBusy(true); $('#prediction-empty').hidden = true; $('#results').hidden = true;
   const started = performance.now(), eventId = state.event.event_id;
   try {
-    const payload = await api('/api/predict', { method: 'POST', body: JSON.stringify({ event_id: eventId, driver: state.driver, fetch_weather: true }) });
+    const payload = await api('/api/predict', { method: 'POST', body: JSON.stringify({ event_id: eventId, driver: state.driver, driver_selection: state.driverSelectionType, fetch_weather: true }) });
     if (state.event?.event_id !== eventId) return;
     payload.client_elapsed_seconds = (performance.now() - started) / 1000;
     state.lastPrediction = payload;
@@ -814,7 +1068,149 @@ async function runPrediction() {
   } finally { setBusy(false); }
 }
 
+
+async function runHistoricalStrategy() {
+  const eventId = state.event?.event_id;
+  const driver = state.driver;
+  if (!eventId || !driver) return;
+  const selected = state.drivers.find((row) => String(row.driver_code || '').toUpperCase() === String(driver).toUpperCase());
+  if (!selected) {
+    setError('Choose an actual participant from the selected historical race.');
+    return;
+  }
+  const requestEventId = eventId;
+  setError(''); setBusy(true); $('#prediction-empty').hidden = true; $('#results').hidden = true;
+  setText('#analysis-status', 'READING THE SELECTED DRIVER’S RECORDED TYRE STINTS AND PIT STOPS…');
+  try {
+    const result = await api('/api/historical-strategy', {
+      method: 'POST', body: JSON.stringify({ event_id: eventId, driver }),
+    });
+    if (state.event?.event_id !== requestEventId) return;
+    renderHistoricalStrategy(result);
+  } catch (error) {
+    if (state.event?.event_id === requestEventId) {
+      $('#prediction-empty').hidden = false;
+      setError(cleanError(error, 'Recorded strategy data is unavailable for this driver and race.'));
+    }
+  } finally {
+    if (state.event?.event_id === requestEventId) setBusy(false);
+  }
+}
+
+function renderHistoricalStrategy(data) {
+  const event = data.event || state.event || {};
+  const stints = data.stints || [];
+  const pitLaps = data.pit_laps || [];
+  const distance = numeric(data.race_distance ?? event.race_laps);
+  const compoundSequence = data.strategy || 'Tyre compounds unavailable';
+  const stintLengths = stints.map((stint) => count(stint.laps));
+  const totalStintLaps = stints.reduce((sum, stint) => sum + Number(stint.laps || 0), 0);
+
+  $('#results').hidden = false;
+  $('#prediction-empty').hidden = true;
+  setText('#result-section-index', '02 / HISTORICAL STRATEGY');
+  setText('#result-title', `Actual race strategy · ${event.race || 'Grand Prix'} · ${event.season || ''}`);
+  setText('#result-context', `${event.circuit || 'Circuit'} · ${data.driver || state.driver} · ${data.team || 'Team not recorded'} · observed event data`);
+  setText('#mode-pill', 'ACTUAL · HISTORICAL');
+  setText('#strategy-card-label', 'ACTUAL TYRE STRATEGY');
+  setText('#strategy-value', compoundSequence);
+  setText('#strategy-subtitle', `${count(stints.length)} recorded stints · ${stintLengths.join(' / ') || '—'} laps · ${count(data.stop_count)} stops`);
+  setText('#pit-window-label', 'ACTUAL PIT LAPS');
+  setText('#pit-window-value', pitLaps.length ? pitLaps.map((lap) => `L${count(lap)}`).join(' · ') : 'NO STOP RECORDED');
+  setText('#pit-window-detail', 'Observed from the next recorded stint start');
+  setText('#primary-pit-label', 'FIRST PIT LAP');
+  setText('#primary-pit-lap', pitLaps.length ? `L${count(pitLaps[0])}` : 'NO STOP');
+  setText('#stops-value', `${count(data.stop_count)} stops · ${count(stints.length)} stints`);
+  setText('#data-support-label', 'LAP COVERAGE');
+  setText('#confidence-value', data.lap_coverage_percent == null ? `${count(data.observed_laps)} LAPS` : `${Number(data.lap_coverage_percent).toFixed(0)}%`);
+  setText('#confidence-detail', `${count(data.observed_laps)} observed laps · actual data, not a prediction confidence`);
+  setText('#distance-label', distance == null ? 'DISTANCE NOT IN SOURCE' : `${count(distance)} LAPS${String(event.race_distance_status || '').toUpperCase() === 'ESTIMATED' ? ' · ESTIMATE' : ''}`);
+
+  const normalizedStints = stints.map((stint) => ({
+    ...stint,
+    width_pct: totalStintLaps > 0 ? Number(stint.laps || 0) / totalStintLaps * 100 : 0,
+  }));
+  renderTimeline(normalizedStints, distance);
+
+  const pitRoot = $('#prediction-pit-lane');
+  pitRoot.innerHTML = '';
+  if (pitLaps.length) {
+    pitRoot.append(makePitLane('ACTUAL PIT STOPS', [], pitLaps.map((lap) => ({ lap, label: `PIT L${lap}`, color: '#f05a64' }))));
+  } else {
+    const note = document.createElement('p'); note.className = 'distribution-empty'; note.textContent = 'No pit transitions were reconstructed from the recorded stint data.'; pitRoot.append(note);
+  }
+  const axis = document.createElement('div'); axis.className = 'pit-lane-axis';
+  axis.innerHTML = `<span>LAP 1</span><span>${escapeHtml(distance == null ? 'RACE DISTANCE NOT IN SOURCE' : `LAP ${count(distance)}`)}</span>`;
+  pitRoot.append(axis);
+
+  setText('#strategy-support', 'Observed tyre-stint sequence from the selected completed race; no simulated scenarios are shown.');
+  setText('#strategy-note', 'Actual recorded stint lengths and pit transitions from the selected race.');
+  setText('#comparison-eyebrow', 'ACTUAL EVENT DATA');
+  setText('#comparison-title', 'Recorded tyre stints');
+  setText('#comparison-card-tag', 'OBSERVED STINT SEQUENCE');
+  const comparison = $('#comparison-list'); comparison.innerHTML = '';
+  normalizedStints.forEach((stint, index) => {
+    const row = document.createElement('div'); row.className = `comparison-row${index === 0 ? ' recommended' : ''}`;
+    const name = document.createElement('b'); name.className = 'comparison-name';
+    name.textContent = `STINT ${String(index + 1).padStart(2, '0')} · ${stint.compound || 'UNKNOWN'}`;
+    const meta = document.createElement('span'); meta.className = 'comparison-detail';
+    meta.textContent = `LAP ${count(stint.start_lap)}–${count(stint.end_lap)} · ${count(stint.laps)} recorded laps${stint.mean_tyre_age == null ? '' : ` · mean tyre age ${Number(stint.mean_tyre_age).toFixed(1)}`}`;
+    row.append(name, meta); comparison.append(row);
+  });
+  if (!comparison.children.length) comparison.textContent = 'No stint details are available.';
+
+  setText('#score-card-tag', 'SOURCE-BACKED OBSERVATIONS');
+  setText('#score-breakdown-title', 'Observed race data');
+  const scoreRoot = $('#score-breakdown'); scoreRoot.innerHTML = '';
+  const evidence = [
+    ['OBSERVED DRIVER LAPS', count(data.observed_laps)],
+    ['RECORDED TYRE STINTS', count(stints.length)],
+    ['RECONSTRUCTED PIT STOPS', count(data.stop_count)],
+    ['TOTAL STINT LAPS', count(totalStintLaps)],
+  ];
+  evidence.forEach(([label, value]) => {
+    const row = document.createElement('div'); row.className = 'score-row';
+    const name = document.createElement('span'); name.textContent = label;
+    const hint = document.createElement('small'); hint.textContent = 'source-backed historical observation';
+    const amount = document.createElement('b'); amount.textContent = value;
+    row.append(name, hint, amount); scoreRoot.append(row);
+  });
+
+  setText('#why-plan-title', 'Historical data notes');
+  const why = $('#why-list'); why.innerHTML = '';
+  [
+    data.note,
+    `Source: ${data.source || 'stored event lap observations'}.`,
+    `${count(data.observed_laps)} recorded laps were available for ${data.driver || state.driver}.`,
+    distance == null ? 'The race distance is not available in the event record.' : `Race distance reference: ${count(distance)} laps${String(event.race_distance_status || '').toUpperCase() === 'ESTIMATED' ? ' (estimated)' : ''}.`,
+  ].filter(Boolean).forEach((text) => { const item = document.createElement('li'); item.textContent = text; why.append(item); });
+  setText('#data-cutoff-label', 'OBSERVATION SOURCE');
+  setText('#data-cutoff', data.source || 'Stored event lap observations');
+  setText('#inventory-note-label', 'EVENT DATA SCOPE');
+  setText('#inventory-note', 'Recorded tyre compounds and stint changes for the selected driver');
+  setText('#prediction-model-note', 'This is the strategy actually recorded in the completed race, not a hypothetical pre-race model recommendation.');
+  setText('#prediction-runtime', `${count(data.observed_laps)} LAP OBSERVATIONS · ${count(stints.length)} STINTS · ${count(data.stop_count)} STOPS`);
+  setText('#prediction-cache-status', 'SOURCE-BACKED HISTORICAL EVENT DATA');
+  setText('#results-disclaimer', 'Historical strategy reconstructed from observed event lap and tyre data. Missing or incomplete stint records are not inferred.');
+  $('#results').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
 function renderPrediction(payload) {
+  setText('#strategy-card-label', 'RECOMMENDED TYRE PLAN');
+  setText('#pit-window-label', 'PIT WINDOW');
+  setText('#primary-pit-label', 'PRIMARY PIT LAP');
+  setText('#data-support-label', 'DATA SUPPORT');
+  setText('#result-section-index', '02 / PRE-RACE STRATEGY');
+  setText('#data-cutoff-label', 'TRAINING CUTOFF');
+  setText('#inventory-note-label', 'TYRE INVENTORY / NOMINATION');
+  setText('#strategy-note', 'Scenario weights are heuristic support, not probabilities of strategy success.');
+  setText('#comparison-eyebrow', 'FEASIBLE ALTERNATIVES');
+  setText('#comparison-title', 'Strategy comparison');
+  setText('#comparison-card-tag', 'API-RANKED PLANS');
+  setText('#score-card-tag', 'SECONDS · LOWER IS BETTER');
+  setText('#score-breakdown-title', 'Score breakdown');
+  setText('#why-plan-title', 'Why this plan?');
+  setText('#results-disclaimer', 'Educational pre-race estimate. Weather weights are heuristic, unconfirmed future entries are not official grid data, and estimated times are not calibrated guarantees.');
   const event = payload.event || {}, result = payload.result || {}, plan = result.expected_strategy || {};
   const primary = result.primary_strategy || plan;
   const pitLaps = primary.pit_laps || plan.pit_laps || payload.pit_laps || [];
@@ -834,8 +1230,9 @@ function renderPrediction(payload) {
   const support = payload.confidence?.score ?? result.confidence_score;
   setText('#confidence-value', numeric(support) == null ? '—' : `${Number(support).toFixed(0)} / 100`);
   setText('#confidence-detail', `${result.confidence_level || 'MODEL'} · data support, not a win probability`);
-  const distance = numeric(result.race_distance) ?? numeric(event.race_laps);
-  setText('#distance-label', distance == null ? 'DISTANCE NOT IN SOURCE' : `${count(distance)} LAPS`);
+  const distance = numeric(result.race_distance?.race_distance ?? result.race_distance) ?? numeric(event.race_laps);
+  const distanceEstimate = String(result.race_distance?.race_distance_status || event.race_distance_status || '').toUpperCase() === 'ESTIMATED';
+  setText('#distance-label', distance == null ? 'DISTANCE NOT IN SOURCE' : `${count(distance)} LAPS${distanceEstimate ? ' · ESTIMATE' : ''}`);
   renderTimeline(payload.timeline || [], distance);
   renderPitPrediction(state.context?.circuit_analysis || {}, payload);
   renderStrategySupport(result.scenarios || []);
@@ -854,6 +1251,10 @@ function renderPrediction(payload) {
   const bundledRaceCount = numeric(bundledLearning.circuit_races_used ?? bundledLearning.circuit_history?.race_count);
   const liveRaceCount = numeric(visibleCoverage.race_count);
   let modelNote = `${result.training_cutoff_policy || 'The event bundle uses the conservative event-date cutoff.'} Prediction models are loaded from offline artifacts; the selected event was not used for training.`;
+  const distanceInfo = payload.race_distance || {};
+  if (distanceEstimate) modelNote += ` Race distance is an estimate (${distanceInfo.race_distance_source || event.race_distance_source || 'historical source'}; ${count(distanceInfo.race_distance_sample_size ?? event.race_distance_sample_size)} historical races; ${distanceInfo.race_distance_confidence || event.race_distance_confidence || 'uncertainty unavailable'} confidence).`;
+  const weatherInfo = payload.weather_context || {};
+  modelNote += ` Weather source: ${weatherInfo.source || 'unknown'}; forecast ${weatherInfo.forecast_available ? 'available' : 'unavailable'}${weatherInfo.forecast_horizon_days == null ? '' : ` at ${count(weatherInfo.forecast_horizon_days)} days horizon`}; dry baseline ${weatherInfo.dry_baseline_assumption_applied ? 'applied' : 'not applied'}.`;
   if (liveRaceCount != null && bundledRaceCount != null && liveRaceCount !== bundledRaceCount) {
     modelNote += ` The live circuit panel contains ${count(liveRaceCount)} races; this event bundle reports ${count(bundledRaceCount)} embedded circuit races. The API does not expose the bundle's global fallback profile values.`;
   }
@@ -1010,68 +1411,16 @@ function renderReasons(primary, result, payload) {
   reasons.slice(0, 6).forEach((text) => { const item = document.createElement('li'); item.textContent = text; root.append(item); });
 }
 
-async function loadHistoricalSeasons() {
-  const select = $('#historical-season'); select.innerHTML = ''; setOption(select, '', 'Choose season');
-  state.seasons.forEach((year) => setOption(select, year, String(year)));
-  select.disabled = !state.seasons.length;
-}
-
-async function loadHistoricalEvents(season) {
-  const eventSelect = $('#historical-event'); eventSelect.innerHTML = ''; setOption(eventSelect, '', 'Loading completed races…'); eventSelect.disabled = true;
-  $('#historical-driver').innerHTML = ''; setOption($('#historical-driver'), '', 'Select a completed race first'); $('#historical-driver').disabled = true; $('#historical-run').disabled = true;
-  if (!season) return;
-  try {
-    const data = await api(`/api/historical-events?season=${encodeURIComponent(season)}`);
-    eventSelect.innerHTML = ''; setOption(eventSelect, '', 'Choose a completed race');
-    (data.events || []).forEach((event) => setOption(eventSelect, event.event_id, `${event.race} · ${event.circuit} · ${fmtDate(event.event_date)}`));
-    if (!(data.events || []).length) setOption(eventSelect, '', 'No completed race rows in this season');
-    eventSelect.disabled = false;
-  } catch (error) { eventSelect.innerHTML = ''; setOption(eventSelect, '', cleanError(error, 'Completed races could not be loaded.')); }
-}
-
-async function loadHistoricalDrivers(eventId) {
-  const select = $('#historical-driver'); select.innerHTML = ''; setOption(select, '', 'Loading event drivers…'); select.disabled = true;
-  if (!eventId) return;
-  try {
-    const data = await api(`/api/drivers?event_id=${encodeURIComponent(eventId)}`);
-    select.innerHTML = ''; setOption(select, '', 'Choose observed participant');
-    (data.drivers || []).forEach((driver) => setOption(select, driver.driver_code, `${driver.driver_name || driver.driver_code} · ${driver.driver_code}`));
-    if (!(data.drivers || []).length) setOption(select, '', 'No source-backed driver entries');
-    select.disabled = false; $('#historical-run').disabled = true;
-  } catch (error) { select.innerHTML = ''; setOption(select, '', cleanError(error, 'Event participants could not be loaded.')); }
-}
-
-async function runBacktest() {
-  const eventId = $('#historical-event').value, driver = $('#historical-driver').value, output = $('#historical-result');
-  if (!eventId || !driver) return;
-  output.hidden = false; output.innerHTML = '<p class="empty-state"><b>BACKTEST RUNNING</b>Scoring from the pre-race cutoff, then comparing against the completed event.</p>';
-  $('#historical-run').disabled = true;
-  try {
-    const result = await api('/api/backtest', { method: 'POST', body: JSON.stringify({ event_id: eventId, driver }) });
-    output.innerHTML = '';
-    const rows = [
-      ['PREDICTED STRATEGY', result.predicted_strategy], ['ACTUAL STRATEGY', result.actual_strategy],
-      ['PREDICTED PIT LAPS', Array.isArray(result.predicted_pit_laps) ? result.predicted_pit_laps.map(count).join(', ') || 'No stop' : 'Not returned'],
-      ['ACTUAL PIT LAPS', Array.isArray(result.actual_pit_laps) ? result.actual_pit_laps.map(count).join(', ') || 'No stop' : 'Not returned'],
-      ['SEQUENCE SIMILARITY', pct(result.strategy_sequence_similarity)], ['TRAINING CUTOFF', result.training_cutoff_time_utc],
-      ['EVALUATION LAPS USED FOR TRAINING', result.selected_event_laps_used_for_training == null ? 'Not reported' : (result.selected_event_laps_used_for_training ? 'Yes' : 'No')],
-    ];
-    rows.forEach(([label, value]) => {
-      const item = document.createElement('div'); item.className = 'backtest-metric';
-      const name = document.createElement('span'); name.textContent = label;
-      const amount = document.createElement('b'); amount.textContent = value == null || value === '' ? 'Not reported' : String(value);
-      item.append(name, amount); output.append(item);
-    });
-    if (result.note) { const note = document.createElement('p'); note.className = 'chart-note'; note.textContent = result.note; output.append(note); }
-  } catch (error) {
-    output.textContent = cleanError(error, 'Backtest could not be completed for this race and driver.');
-  } finally { $('#historical-run').disabled = false; }
-}
-
 async function showQuality() {
   try {
     if (!state.quality) state.quality = await api('/api/quality');
     const report = state.quality;
+    const coverageSeason = Number(state.event?.season || state.seasonContext?.season || state.activeSeason);
+    let coverage = null;
+    if (Number.isInteger(coverageSeason) && coverageSeason > 0) {
+      try { coverage = await api(`/api/data-coverage?season=${encodeURIComponent(coverageSeason)}`); }
+      catch { coverage = null; }
+    }
     const root = $('#quality-details'); root.innerHTML = '';
     const rows = [
       ...Object.entries(report.tables || {}).map(([name, amount]) => [name.replaceAll('_', ' '), count(amount)]),
@@ -1079,6 +1428,16 @@ async function showQuality() {
       ['Events without historical weather', count(report.missing_weather_events)],
       ['Overall status', report.status || 'Not reported'],
     ];
+    if (coverage) {
+      rows.push([`${coverage.season} calendar races`, count(coverage.scheduled_races)]);
+      rows.push(['Observed lap data', `${count(coverage.races_with_observed_laps)} / ${count(coverage.races_expected_to_have_observations)}`]);
+      rows.push(['Missing lap observations', count(coverage.races_missing_lap_observations)]);
+      Object.entries(coverage.dimensions || {}).forEach(([name, item]) => {
+        const statuses = item.events_by_status || {};
+        rows.push([`${name.replaceAll('_', ' ')} · available / unavailable / unsupported`,
+          `${count(statuses.available || 0)} / ${count(statuses.unavailable || 0)} / ${count(statuses.historical_source_not_supported || 0)}`]);
+      });
+    }
     rows.forEach(([label, value]) => {
       const item = document.createElement('div'); item.className = 'quality-row';
       const name = document.createElement('span'); name.textContent = label;
@@ -1094,7 +1453,64 @@ function toast(message) {
   window.setTimeout(() => { node.hidden = true; }, 4200);
 }
 
-$('#driver-select').addEventListener('change', (event) => { state.driver = event.target.value || null; updateDriverCard(); });
+async function loadPredictionAccuracy() {
+  const root = $('#accuracy-summary');
+  if (!root) return;
+  try {
+    const summary = await api('/api/prediction-accuracy');
+    $('#accuracy-sample').textContent = `${count(summary.sample_size)} EVALUATED`;
+    const values = [
+      ['TOTAL PREDICTIONS', count(summary.total_predictions)],
+      ['EVALUATED / PENDING', `${count(summary.evaluated_completed_races)} / ${count(summary.pending_predictions)}`],
+      ['STOP-COUNT EXACT', summary.stop_count_exact_accuracy == null ? 'Not yet measured' : pct(summary.stop_count_exact_accuracy)],
+      ['STOP-COUNT MAE', summary.mean_absolute_stop_count_error == null ? 'Not yet measured' : Number(summary.mean_absolute_stop_count_error).toFixed(2)],
+      ['TYRE SEQUENCE MATCH', summary.tyre_sequence_accuracy == null ? 'Not yet measured' : pct(summary.tyre_sequence_accuracy)],
+      ['PIT-WINDOW DEVIATION', summary.mean_absolute_pit_window_deviation_laps == null ? 'Not yet measured' : `${Number(summary.mean_absolute_pit_window_deviation_laps).toFixed(1)} laps`],
+      ['LAP-TIME ERROR', 'Unavailable · no comparable lap predictions'],
+    ];
+    root.innerHTML = '';
+    values.forEach(([label, value]) => {
+      const cell = document.createElement('div'); const name = document.createElement('span'); const amount = document.createElement('b');
+      name.textContent = label; amount.textContent = value; cell.append(name, amount); root.append(cell);
+    });
+    [
+      ['SEASON COMPARISON', summary.by_season || [], 'season'],
+      ['CIRCUIT COMPARISON', summary.by_circuit || [], 'circuit'],
+      ['MODEL COMPARISON', summary.by_model || [], 'model_id'],
+    ].forEach(([title, groups, key]) => {
+      if (!groups.length) return;
+      const section = document.createElement('div'); section.className = 'accuracy-slices';
+      const heading = document.createElement('b'); heading.textContent = title; section.append(heading);
+      groups.slice(-4).forEach((group) => {
+        const line = document.createElement('p');
+        const sampleCount = count(group.sample_size);
+        const mae = group.mean_absolute_stop_count_error == null ? 'MAE unavailable' : `stop MAE ${Number(group.mean_absolute_stop_count_error).toFixed(2)}`;
+        line.textContent = `${String(group[key] ?? 'Unknown').slice(0, 40)} · n=${sampleCount} · ${mae}`;
+        section.append(line);
+      });
+      root.append(section);
+    });
+  } catch {
+    $('#accuracy-sample').textContent = 'UNAVAILABLE';
+    root.textContent = 'Accuracy data could not be loaded.';
+  }
+}
+
+async function loadLiveStatus() {
+  try {
+    const live = await api('/api/live/status');
+    $('#live-status').textContent = live.status || 'LIVE DATA UNAVAILABLE';
+    const details = [live.message];
+    if (live.active_session) details.push(`${live.active_session} · ${live.session_status || 'status unavailable'}`);
+    if (live.freshness) details.push(`${count(live.freshness.age_seconds)} seconds old · ${count((live.drivers || []).length)} driver records`);
+    $('#live-detail').textContent = details.filter(Boolean).join(' · ') || 'Live source freshness is unavailable.';
+  } catch {
+    $('#live-status').textContent = 'UNAVAILABLE';
+    $('#live-detail').textContent = 'Live monitor status could not be loaded.';
+  }
+}
+
+$('#driver-select').addEventListener('change', (event) => { state.driverSelectionType = state.context?.driver_selection?.type === 'season_roster' ? 'season_roster' : 'confirmed'; state.driver = event.target.value || null; updateDriverCard(); });
 $('#predict-button').addEventListener('click', runPrediction);
 $('#refresh-weather').addEventListener('click', () => loadWeather(true));
 $('#refresh-data').addEventListener('click', async () => {
@@ -1106,15 +1522,21 @@ $('#refresh-data').addEventListener('click', async () => {
   } catch (error) { toast(cleanError(error, 'The local database refresh failed.')); }
   finally { button.disabled = false; }
 });
-$('#historical-season').addEventListener('change', (event) => loadHistoricalEvents(event.target.value));
-$('#historical-event').addEventListener('change', (event) => loadHistoricalDrivers(event.target.value));
-$('#historical-driver').addEventListener('change', (event) => { $('#historical-run').disabled = !event.target.value; });
-$('#historical-run').addEventListener('click', runBacktest);
 $('#quality-link').addEventListener('click', showQuality);
 $('#quality-dialog').addEventListener('click', (event) => { if (event.target === $('#quality-dialog')) $('#quality-dialog').close(); });
-$('#race-season').addEventListener('change', (event) => { loadRaceOptions(event.target.value); });
+$('#race-season').addEventListener('change', async (event) => { await loadRaceOptions(event.target.value); await loadDataCenter(); });
 $('#race-select').addEventListener('change', (event) => { if (event.target.value) selectRace(event.target.value, { preset: 'choose' }); });
 $('#current-race-button').addEventListener('click', () => selectRacePreset('current'));
 $('#next-race-button').addEventListener('click', () => selectRacePreset('next'));
 $('#choose-race-button').addEventListener('click', () => { state.activePreset = 'choose'; updatePresetButtons(); $('#race-select').focus(); });
 loadHome();
+loadPredictionAccuracy();
+loadLiveStatus();
+
+// Re-check the selected race's forecast periodically. Provider-side caching
+// prevents unnecessary requests; newly published forecasts are picked up
+// automatically while the dashboard remains open.
+setInterval(() => {
+  const status = String(state.event?.event_status || '').toUpperCase();
+  if (state.event?.event_id && ['UPCOMING', 'CURRENT'].includes(status)) loadWeather(false);
+}, 15 * 60 * 1000);

@@ -224,6 +224,10 @@ def test_new_race_version_rebuilds_only_later_bundles_and_failure_isolated(
     assert all(path.exists() for path in old_future_artifacts.values())
 
     monkeypatch.setattr(app_module, "app_today", lambda: date(2026, 10, 6))
+    monkeypatch.setattr(app_module, "event_prediction_state", lambda _event: {
+        "state": "UPCOMING", "pre_race_allowed": True, "race_start_time_utc": None,
+        "timezone": "Asia/Kolkata", "start_time_available": False,
+    })
     client = app_module.create_app(initialize_data=False).test_client()
     context = client.get(f"/api/event-context/{futures[0]['event_id']}")
     assert context.status_code == 200

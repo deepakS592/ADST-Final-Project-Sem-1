@@ -54,8 +54,7 @@ def test_prediction_uses_artifact_and_repeat_cache_without_loading_all_laps(monk
 
     monkeypatch.setattr(service, "get_event", lambda event_id: event)
     monkeypatch.setattr(service, "classify_event_status", lambda *args: "CURRENT")
-    monkeypatch.setattr(service, "event_driver", lambda *args: None)
-    monkeypatch.setattr(service, "driver_options_for_event", lambda *args: {"drivers": [{"driver_code": "VER"}]})
+    monkeypatch.setattr(service, "event_driver", lambda *args: {"driver_code": "VER"})
     monkeypatch.setattr(service, "app_today", lambda: date(2026, 10, 3))
     monkeypatch.setattr(service, "_data_version", lambda cutoff: (version_cutoffs.append(cutoff) or "test-data-v1"))
     monkeypatch.setattr(service, "driver_laps_frame", lambda *args, **kwargs: history.copy())
@@ -84,6 +83,8 @@ def test_prediction_uses_artifact_and_repeat_cache_without_loading_all_laps(monk
         assert first["pit_window"]["central_lap"] == 24
         assert first["prediction_timings"]["response_ms"] < 5000
         assert first["cache_hits"]["prediction"] is False
+        assert first["weather_context"]["forecast_available"] is False
+        assert first["weather_context"]["dry_baseline_assumption_applied"] is True
         assert second["cache_hits"]["prediction"] is True
         assert calls == {"analysis": 1, "bundle": 1}
         assert {"database_ms", "model_ms", "weather_ms", "strategy_generation_ms", "simulation_ms", "response_ms"}.issubset(second["prediction_timings"])

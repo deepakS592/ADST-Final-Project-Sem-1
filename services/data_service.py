@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -19,6 +18,7 @@ from services.database import PROJECT_ROOT, connect, initialize_schema
 
 COMPOUNDS = {"SOFT", "MEDIUM", "HARD", "INTERMEDIATE", "WET"}
 EVENT_KEY_COLUMNS = ["Season", "Round", "Race"]
+SEASON_DRIVER_ROSTERS_PATH = PROJECT_ROOT / "data" / "season_driver_rosters.csv"
 LAP_COLUMNS = [
     "event_id", "Season", "Round", "Race", "EventName", "OfficialEventName", "Circuit",
     "Country", "Location", "EventDate", "RaceLaps", "Driver", "DriverName", "DriverNumber",
@@ -28,8 +28,87 @@ LAP_COLUMNS = [
 
 
 def _event_id(season: int, round_number: int, race: str) -> str:
-    digest = hashlib.sha1(f"{season}|{round_number}|{race}".encode("utf-8")).hexdigest()[:10]
-    return f"{season}-{round_number:02d}-{digest}"
+    """Stable identity for one provider calendar round, independent of its label.
+
+    ``race`` is retained in the signature for existing callers but display-name
+    translations and title changes must not create another event identity.
+    """
+    return f"{int(season)}-{int(round_number):02d}"
+
+
+def race_distance_context(event: dict, connection=None) -> dict:
+    """Resolve an official distance or a same-event, same-circuit historical estimate."""
+    raw_distance = pd.to_numeric(pd.Series([event.get("race_laps")]), errors="coerce").iloc[0]
+    if pd.notna(raw_distance) and raw_distance > 0:
+        source = str(event.get("race_laps_source") or (
+            "observed race timing" if str(event.get("season_status") or "").casefold() not in {"upcoming", "current/scheduled", "calendar-only"}
+            else "calendar metadata; provenance unspecified"
+        ))
+        official = ("official" in source.casefold() or ("observed" in source.casefold() and "timing" in source.casefold())) and not any(token in source.casefold() for token in ("estimate", "median"))
+        uncertainty = event.get("race_laps_uncertainty")
+        if isinstance(uncertainty, str):
+            try:
+                uncertainty = json.loads(uncertainty)
+            except (TypeError, json.JSONDecodeError):
+                uncertainty = None
+        return {
+            "race_distance": int(raw_distance), "race_distance_status": "OFFICIAL" if official else "ESTIMATED",
+            "race_distance_source": source, "race_distance_sample_size": int(event.get("race_laps_sample_size") or 0),
+            "race_distance_confidence": event.get("race_laps_confidence") or ("HIGH" if official else "LOW"),
+            "race_distance_uncertainty": uncertainty,
+        }
+    race = str(event.get("race") or "").strip().casefold()
+    circuit = str(event.get("circuit") or "").strip()
+    event_date = str(event.get("event_date") or "9999-12-31")[:10]
+    if not race or not circuit or circuit.casefold() == "unknown":
+        return _unavailable_distance_context()
+    identity = circuit_identity_key(circuit)
+    if connection is None:
+        with connect() as conn:
+            rows = [dict(row) for row in conn.execute(
+                "SELECT e.race,e.circuit,e.event_date,e.race_laps,e.race_laps_source "
+                "FROM events e WHERE e.event_date<? AND e.race_laps>0 AND e.event_id<>?",
+                (event_date, str(event.get("event_id") or "")),
+            )]
+    else:
+        rows = [dict(row) for row in connection.execute(
+            "SELECT e.race,e.circuit,e.event_date,e.race_laps,e.race_laps_source "
+            "FROM events e WHERE e.event_date<? AND e.race_laps>0 AND e.event_id<>?",
+            (event_date, str(event.get("event_id") or "")),
+        )]
+    sample = []
+    for row in rows:
+        if str(row.get("race") or "").strip().casefold() != race:
+            continue
+        if circuit_identity_key(row.get("circuit")) != identity:
+            continue
+        try:
+            sample.append(int(row["race_laps"]))
+        except (TypeError, ValueError):
+            continue
+    if not sample:
+        return _unavailable_distance_context()
+    values = pd.Series(sample, dtype="int64")
+    counts = values.value_counts()
+    # The mode rejects outlying layouts/shortened events where event naming is shared;
+    # the median of modal observations gives a robust whole-lap estimate.
+    modal_laps = int(counts.index[0])
+    modal_values = values[values.eq(modal_laps)]
+    estimate = int(round(float(modal_values.median())))
+    modal_share = float(counts.iloc[0] / len(values))
+    confidence = "HIGH" if len(values) >= 4 and modal_share >= .75 else "MEDIUM" if len(values) >= 2 and modal_share >= .6 else "LOW"
+    low, high = int(values.min()), int(values.max())
+    return {
+        "race_distance": estimate, "race_distance_status": "ESTIMATED",
+        "race_distance_source": "median of prior same-event races at the same circuit configuration",
+        "race_distance_sample_size": len(values), "race_distance_confidence": confidence,
+        "race_distance_uncertainty": {"observed_min_laps": low, "observed_max_laps": high, "modal_share": round(modal_share, 3)},
+    }
+
+
+def _unavailable_distance_context() -> dict:
+    return {"race_distance": None, "race_distance_status": "UNAVAILABLE", "race_distance_source": None,
+            "race_distance_sample_size": 0, "race_distance_confidence": "NONE", "race_distance_uncertainty": None}
 
 
 def _cutoff_data_versions(
@@ -184,6 +263,7 @@ def _history_frames(base_laps: pd.DataFrame | None = None) -> tuple[pd.DataFrame
             "country": str(first["Country"]), "location": str(first["Location"]),
             "event_date": str(first["EventDate"])[:10],
             "race_laps": int(distance.max()) if not distance.empty else None,
+            "race_laps_source": "observed historical race timing" if not distance.empty else None,
             "season_status": "historical",
         })
 
@@ -229,7 +309,7 @@ def _history_frames(base_laps: pd.DataFrame | None = None) -> tuple[pd.DataFrame
 
 
 def sync_calendar_metadata(connection=None, *, refreshed_seasons: list[int] | None = None) -> int:
-    """Import upcoming calendar rows as event metadata without adding entrants or laps."""
+    """Import source-backed race calendars for every season without fabricating entrants or lap observations."""
     _calendar_race_start_times.cache_clear()
     calendar = _read_csv_if_present(CALENDAR_UPDATES_PATH)
     if calendar.empty:
@@ -266,18 +346,56 @@ def sync_calendar_metadata(connection=None, *, refreshed_seasons: list[int] | No
                 continue
             if not race:
                 continue
-            event_id = _event_id(season, round_number, race)
+            existing = conn.execute(
+                "SELECT event_id FROM events WHERE season=? AND round=? AND event_date=? AND LOWER(TRIM(circuit))=LOWER(TRIM(?)) ORDER BY event_id LIMIT 1",
+                (season, round_number, event_date, str(row.get("Circuit") or "Unknown")),
+            ).fetchone()
+            event_id = str(existing[0]) if existing else _event_id(season, round_number, race)
             race_laps = pd.to_numeric(pd.Series([row.get("RaceLaps")]), errors="coerce").iloc[0]
+            distance_source = str(row.get("RaceLapsSource") or "").strip()
+            sample_size = pd.to_numeric(pd.Series([row.get("RaceLapsSampleSize")]), errors="coerce").iloc[0]
+            sample_size = int(sample_size) if pd.notna(sample_size) and sample_size >= 0 else 0
+            distance_confidence = str(row.get("RaceLapsConfidence") or "").strip() or None
+            uncertainty = row.get("RaceLapsUncertainty")
+            if isinstance(uncertainty, dict):
+                uncertainty = json.dumps(uncertainty)
+            elif uncertainty and isinstance(uncertainty, str):
+                try:
+                    uncertainty = json.dumps(json.loads(uncertainty))
+                except (TypeError, json.JSONDecodeError):
+                    uncertainty = None
+            if pd.isna(race_laps) or race_laps <= 0:
+                estimate = race_distance_context({
+                    "event_id": event_id, "race": race, "circuit": row.get("Circuit"),
+                    "event_date": event_date, "race_laps": None,
+                }, conn)
+                race_laps = estimate["race_distance"]
+                distance_source = estimate["race_distance_source"] or ""
+                sample_size = estimate["race_distance_sample_size"]
+                distance_confidence = estimate["race_distance_confidence"]
+                uncertainty = json.dumps(estimate["race_distance_uncertainty"]) if estimate["race_distance_uncertainty"] else None
+            elif distance_source:
+                distance_confidence = "MEDIUM" if any(token in distance_source.casefold() for token in ("estimate", "median", "historical")) else "HIGH"
             cursor = conn.execute(
-                "INSERT OR IGNORE INTO events(event_id,season,round,race,event_name,official_event_name,circuit,country,location,event_date,race_laps,season_status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO events(event_id,season,round,race,event_name,official_event_name,circuit,country,location,event_date,race_laps,race_laps_source,race_laps_sample_size,race_laps_confidence,race_laps_uncertainty,season_status) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (event_id, season, round_number, race, race,
                  str(row.get("OfficialEventName") or race), str(row.get("Circuit") or "Unknown"),
                  str(row.get("Country") or "Unknown"), str(row.get("Location") or row.get("Circuit") or "Unknown"),
                  event_date, int(race_laps) if pd.notna(race_laps) and race_laps > 0 else None,
+                 distance_source or ("calendar metadata; provenance unspecified" if pd.notna(race_laps) else None),
+                 sample_size, distance_confidence, uncertainty,
                  "upcoming" if race_day > app_today() else "current/scheduled" if race_day == app_today() else "calendar-only"),
             )
             inserted += int(cursor.rowcount > 0)
+            for alias in (race, str(row.get("OfficialEventName") or "").strip()):
+                if alias:
+                    conn.execute(
+                        "INSERT INTO event_aliases(event_id,provider,provider_event_id,alias,event_type,source) "
+                        "VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,provider,alias,event_type) DO NOTHING",
+                        (event_id, str(row.get("CalendarSource") or "calendar"), f"{season}:{round_number}",
+                         alias, "GRAND_PRIX", str(row.get("SourceURL") or "calendar")),
+                    )
         if own_connection:
             conn.commit()
     finally:
@@ -363,6 +481,7 @@ def import_project_data(*, force: bool = False, append_only: bool = False) -> di
             "location": first.get("Location"),
             "event_date": str(first.get("EventDate", ""))[:10],
             "race_laps": int(observed_laps.max()) if not observed_laps.empty else None,
+            "race_laps_source": "observed race timing" if not observed_laps.empty else None,
             "season_status": "current/partial" if season == datetime.now(timezone.utc).year else "historical",
         })
 
@@ -566,6 +685,9 @@ def events_for_season(season: int) -> list[dict]:
     today = app_today()
     events = [dict(row) for row in rows]
     for event in events:
+        event.update(race_distance_context(event))
+        if event.get("race_distance") is not None:
+            event["race_laps"] = event["race_distance"]
         event["race_start_time_utc"] = event_race_start_time_utc(event)
         event["event_status"] = classify_event_status(event, today)
         event["has_race_observations"] = int(event.get("observed_lap_count") or 0) > 0
@@ -729,7 +851,9 @@ def season_state(season: int, on_date: date | None = None, now: datetime | None 
         )
         state = "ACTIVE SEASON" if progressed else "PRE-SEASON"
     else:
-        state = "SEASON COMPLETE"
+        state = "SEASON COMPLETE" if observed_races >= len(events) else "DATA INCOMPLETE"
+    calendar_status = "IN PROGRESS" if current or upcoming else "COMPLETE"
+    missing_observations = max(0, len(events) - observed_races)
     message = None
     if observed_races == 0 and historical_races == 0:
         message = f"No {int(season)} race observations available yet. Predictions use historical circuit, driver, tyre and weather information."
@@ -740,7 +864,9 @@ def season_state(season: int, on_date: date | None = None, now: datetime | None 
         )
     return {
         "season": int(season), "state": state, "label": state,
+        "calendar_status": calendar_status,
         "calendar_events": len(events), "observed_races": int(observed_races),
+        "scheduled_races": len(events), "missing_race_observations": missing_observations,
         "historical_races": int(historical_races),
         "current_event_id": current[0]["event_id"] if current else None,
         "next_event_id": upcoming[0]["event_id"] if upcoming else None,
@@ -761,7 +887,7 @@ def season_catalog(on_date: date | None = None, now: datetime | None = None) -> 
     current = [item for item in states if item["state"] in {"CURRENT RACE", "RACE IN PROGRESS"}]
     active = [item for item in states if item["state"] == "ACTIVE SEASON"]
     preseason = [item for item in states if item["state"] == "PRE-SEASON"]
-    complete = [item for item in states if item["state"] == "SEASON COMPLETE"]
+    complete = [item for item in states if item.get("calendar_status") == "COMPLETE"]
     if current:
         primary = current[0]
     elif active:
@@ -838,45 +964,205 @@ def completed_events_for_season(season: int, on_date: date | None = None) -> lis
 
 
 def drivers_for_event(event_id: str) -> list[dict]:
+    """Return event roster rows, falling back to drivers actually observed in lap data.
+
+    Older imports may contain complete lap observations without a populated
+    event_drivers registry. Those lap records are still authoritative evidence
+    that a driver participated and must remain usable for historical analysis.
+    """
     with connect() as connection:
         rows = connection.execute("SELECT * FROM event_drivers WHERE event_id=? ORDER BY driver_code", (event_id,)).fetchall()
-    return [dict(row) for row in rows]
+        if rows:
+            return [dict(row) for row in rows]
+        observed = connection.execute(
+            "SELECT UPPER(TRIM(Driver)) AS driver_code, "
+            "MAX(NULLIF(TRIM(DriverName), '')) AS driver_name, "
+            "MAX(NULLIF(TRIM(DriverNumber), '')) AS driver_number, "
+            "MAX(NULLIF(TRIM(Team), '')) AS team "
+            "FROM laps WHERE event_id=? AND Driver IS NOT NULL AND TRIM(Driver)<>'' "
+            "GROUP BY UPPER(TRIM(Driver)) ORDER BY UPPER(TRIM(Driver))",
+            (event_id,),
+        ).fetchall()
+    return [{
+        **dict(row), "entry_status": "observed in imported race lap data",
+        "prediction_eligible": True, "source": "SQLite race lap observations",
+    } for row in observed]
 
 
-def driver_options_for_event(event_id: str) -> dict:
-    """Return actual event participants or explicitly unconfirmed historic candidates."""
+def _confirmed_season_lineup(season: int) -> list[dict]:
+    """Load a source-attributed, season-level driver lineup.
+
+    A season contract/lineup is deliberately distinct from an event-specific
+    entry list. It may populate future-season choices, but it is never reported
+    as proof that a driver has been nominated for a particular Grand Prix.
+    """
+    path = Path(SEASON_DRIVER_ROSTERS_PATH)
+    if not path.exists():
+        return []
+    required = {
+        "season", "driver_code", "driver_name", "team", "lineup_status",
+        "entry_scope", "source_name", "source_url", "source_published_at",
+        "verified_at", "event_entry_status",
+    }
+    try:
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+    except (OSError, pd.errors.ParserError, UnicodeError):
+        return []
+    if required - set(frame.columns):
+        return []
+    frame["season"] = pd.to_numeric(frame["season"], errors="coerce")
+    selected = frame[
+        (frame["season"] == int(season))
+        & frame["lineup_status"].astype(str).str.casefold().eq("confirmed")
+        & frame["entry_scope"].astype(str).str.casefold().eq("season_lineup")
+    ].copy()
+    if selected.empty:
+        return []
+    selected["driver_code"] = selected["driver_code"].astype(str).str.strip().str.upper()
+    selected = selected[
+        selected["driver_code"].ne("")
+        & selected["driver_name"].astype(str).str.strip().ne("")
+        & selected["team"].astype(str).str.strip().ne("")
+    ].drop_duplicates(["season", "driver_code"], keep="last")
+    return selected.to_dict("records")
+
+
+def _historical_driver_candidates(connection, cutoff: str, season: int) -> list[dict]:
+    has_season_history = connection.execute(
+        "SELECT 1 FROM laps WHERE Season=? AND EventDate < ? LIMIT 1", (season, cutoff),
+    ).fetchone() is not None
+    where = "EventDate < ? AND Driver IS NOT NULL AND TRIM(Driver) <> ''"
+    params: list[object] = [cutoff]
+    if has_season_history:
+        where += " AND Season=?"
+        params.append(season)
+    query = (
+        "SELECT Driver AS driver_code, DriverName AS driver_name, DriverNumber AS driver_number, Team AS team "
+        "FROM (SELECT Driver, DriverName, DriverNumber, Team, ROW_NUMBER() OVER (PARTITION BY Driver ORDER BY EventDate DESC, Season DESC, LapNumber DESC) AS rn "
+        f"FROM laps WHERE {where}) WHERE rn=1 ORDER BY Driver"
+    )
+    candidates = [dict(row) for row in connection.execute(query, params)]
+    for row in candidates:
+        row["entry_status"] = "exploratory historical profile; event entry unconfirmed"
+        row["prediction_eligible"] = True
+    return candidates
+
+
+def driver_options_for_event(event_id: str, *, include_historical_candidates: bool = False) -> dict:
+    """Return only observed event participants or a confirmed season lineup.
+
+    Unconfirmed historical profiles are intentionally never exposed as driver
+    choices. A future season lineup is labeled separately from an event entry.
+    """
     actual = drivers_for_event(event_id)
     if actual:
-        return {"drivers": actual, "selection_type": "observed_participants", "confirmed": True}
+        return {
+            "drivers": actual, "candidates": [], "selection_type": "observed_participants",
+            "confirmed": True, "entries_available": True,
+            "season_lineup_available": False, "season_lineup_confirmed": False,
+            "message": "Source-backed event participants.",
+        }
     with connect() as connection:
-        event_row = connection.execute("SELECT season, event_date, season_status FROM events WHERE event_id=?", (event_id,)).fetchone()
+        event_row = connection.execute(
+            "SELECT season, event_date, season_status FROM events WHERE event_id=?", (event_id,),
+        ).fetchone()
         if not event_row:
-            return {"drivers": [], "selection_type": "unavailable", "confirmed": False}
-        if event_row["season_status"] not in {"upcoming", "current/scheduled"}:
-            return {"drivers": [], "selection_type": "unavailable", "confirmed": False}
+            return {
+                "drivers": [], "candidates": [], "selection_type": "unavailable",
+                "confirmed": False, "entries_available": False,
+                "season_lineup_available": False, "season_lineup_confirmed": False,
+                "message": "Event not found.",
+            }
+        status = classify_event_status({
+            "event_date": event_row["event_date"], "season_status": event_row["season_status"],
+        })
         season = int(event_row["season"])
-        cutoff = str(event_row["event_date"])
-        has_season_history = connection.execute(
-            "SELECT 1 FROM laps WHERE Season=? AND EventDate < ? LIMIT 1", (season, cutoff),
-        ).fetchone() is not None
-        where = "EventDate < ? AND Driver IS NOT NULL AND TRIM(Driver) <> ''"
-        params: list[object] = [cutoff]
-        if has_season_history:
-            where += " AND Season=?"
-            params.append(season)
-        query = (
-            "SELECT Driver AS driver_code, DriverName AS driver_name, DriverNumber AS driver_number, Team AS team "
-            "FROM (SELECT Driver, DriverName, DriverNumber, Team, ROW_NUMBER() OVER (PARTITION BY Driver ORDER BY EventDate DESC, Season DESC, LapNumber DESC) AS rn "
-            f"FROM laps WHERE {where}) WHERE rn=1 ORDER BY Driver"
-        )
-        candidates = [dict(row) for row in connection.execute(query, params)]
-    for row in candidates:
-        row["entry_status"] = "historical candidate; event entry unconfirmed"
-    return {"drivers": candidates, "selection_type": "historical_candidates", "confirmed": False}
+        cutoff = str(event_row["event_date"] or "")[:10]
+        candidates = []
+        lineup = _confirmed_season_lineup(season) if status in {"UPCOMING", "CURRENT"} else []
+        # If a completed event's lap feed is missing, retain a usable pre-race
+        # simulation path from the latest observed lineup in that same season.
+        # This is explicitly labelled as a season-level proxy, never actual race data.
+        if status == "COMPLETED" and not lineup:
+            latest = connection.execute(
+                "SELECT e.event_id FROM events e WHERE e.season=? AND e.event_date<? "
+                "AND (EXISTS (SELECT 1 FROM event_drivers d WHERE d.event_id=e.event_id) "
+                "OR EXISTS (SELECT 1 FROM laps l WHERE l.event_id=e.event_id)) "
+                "ORDER BY e.event_date DESC,e.round DESC LIMIT 1", (season, cutoff),
+            ).fetchone()
+            if latest:
+                lineup = drivers_for_event(str(latest["event_id"]))
+                for row in lineup:
+                    row["season"] = season
+                    row["season_lineup_confirmed"] = False
+                    row["event_entry_confirmed"] = False
+                    row["entry_status"] = "last observed season lineup; selected event entry not verified"
+                    row["source"] = "prior observed event roster in the same season"
+        if lineup:
+            for row in lineup:
+                code = str(row["driver_code"]).strip().upper()
+                has_history = connection.execute(
+                    "SELECT 1 FROM laps WHERE UPPER(Driver)=? AND EventDate < ? LIMIT 1",
+                    (code, cutoff),
+                ).fetchone() is not None if cutoff else False
+                has_team_proxy = False
+                if not has_history and cutoff and row.get("team"):
+                    has_team_proxy = connection.execute(
+                        "SELECT 1 FROM laps WHERE LOWER(TRIM(Team))=LOWER(TRIM(?)) AND EventDate < ? LIMIT 1",
+                        (str(row.get("team")), cutoff),
+                    ).fetchone() is not None
+                row["driver_code"] = code
+                row["driver_number"] = str(row.get("driver_number") or "").strip() or None
+                row["season"] = season
+                if row.get("season_lineup_confirmed") is not False:
+                    row["season_lineup_confirmed"] = True
+                    row["entry_status"] = "confirmed season lineup; event-specific entry not separately published"
+                row["event_entry_confirmed"] = False
+                row["prediction_eligible"] = bool(has_history or has_team_proxy)
+                row["prediction_history_source"] = "driver_history" if has_history else "team_proxy" if has_team_proxy else None
+                row["prediction_eligibility_reason"] = (
+                    None if has_history else "Uses prior teammate/team lap history as a rookie proxy; confidence is reduced." if has_team_proxy
+                    else "No historical Formula 1 lap data is available for this driver or same-team proxy before this event cutoff."
+                )
+            lineup.sort(key=lambda row: (str(row.get("team") or ""), str(row.get("driver_name") or "")))
+            return {
+                "drivers": lineup,
+                "candidates": [],
+                "selection_type": "season_roster",
+                "confirmed": False,
+                "entries_available": False,
+                "season_lineup_available": True,
+                "season_lineup_confirmed": all(
+                    str(row.get("lineup_status", "")).casefold() == "confirmed"
+                    and str(row.get("entry_scope", "")).casefold() == "season_lineup"
+                    for row in lineup
+                ),
+                "season_lineup_source": {
+                    "name": lineup[0].get("source_name") or lineup[0].get("source"),
+                    "url": lineup[0].get("source_url"),
+                    "published_at": lineup[0].get("source_published_at"),
+                    "verified_at": lineup[0].get("verified_at"),
+                },
+                "message": (
+                    f"Confirmed {season} season lineup. Event-specific starting entries have not been separately published or loaded."
+                    if all(row.get("season_lineup_confirmed", True) for row in lineup)
+                    else f"Using the last observed {season} season entry list because this event's participant feed is missing. Event entry is not verified."
+                ),
+            }
+    return {
+        "drivers": [],
+        "candidates": [],
+        "selection_type": "unavailable",
+        "confirmed": False,
+        "entries_available": False,
+        "season_lineup_available": False,
+        "season_lineup_confirmed": False,
+        "message": "Confirmed event entries are unavailable from the loaded sources.",
+    }
 
 
 TRACK_ASSET_ALIASES = {
-    "sepang": "sepang", "sepang international circuit": "sepang",
+    "sepang": "sepang", "sepang international circuit": "sepang", "kuala lumpur": "sepang", "malaysia": "sepang",
     "marina bay": "singapore", "marina bay street circuit": "singapore", "singapore": "singapore",
     "austin": "cota", "circuit of the americas": "cota",
     "mexico city": "mexico_city", "autodromo hermanos rodriguez": "mexico_city",
@@ -896,11 +1182,11 @@ TRACK_ASSET_ALIASES = {
     "melbourne": "albert_park", "albert park": "albert_park", "albert park grand prix circuit": "albert_park",
     "sakhir": "bahrain", "bahrain": "bahrain", "bahrain international circuit": "bahrain",
     "jeddah": "jeddah", "jeddah corniche circuit": "jeddah", "lusail international circuit": "lusail",
-    "yas marina circuit": "yas_marina", "imola": "imola",
+    "yas marina circuit": "yas_marina", "abu dhabi": "yas_marina", "abu dhabi grand prix": "yas_marina", "imola": "imola",
     "autodromo enzo e dino ferrari": "imola", "autodromo enzo e dino ferrari circuit": "imola",
     "le castellet": "paul_ricard", "paul ricard": "paul_ricard",
     "istanbul": "istanbul", "istanbul park": "istanbul", "sochi": "sochi", "sochi autodrom": "sochi",
-    "portimão": "portimao", "portimao": "portimao", "algarve international circuit": "portimao",
+    "portimão": "portimao", "portimao": "portimao", "algarve international circuit": "portimao", "autódromo internacional do algarve": "portimao",
     "nürburgring": "nurburgring", "nurburgring": "nurburgring",
     "mugello": "mugello", "autodromo internazionale del mugello": "mugello",
     "hockenheim": "hockenheim", "hockenheimring": "hockenheim", "sakhir international circuit": "bahrain",
@@ -920,6 +1206,117 @@ def track_asset_for_circuit(circuit: str | None) -> dict:
     return {"slug": slug, "url": f"/static/tracks/{slug}.svg", "available": True, "label": label or None}
 
 
+_TRACK_ASSET_VALID_YEARS = {
+    "baku": (2016, 2200), "cota": (2012, 2200), "interlagos": (1990, 2200),
+    "las_vegas": (2023, 2200), "lusail": (2021, 2200), "mexico_city": (2015, 2200),
+    "monza": (2000, 2200), "singapore": (2008, 2200),
+    "silverstone": (2010, 2200), "spa": (2007, 2200), "suzuka": (2003, 2200),
+    "yas_marina": (2021, 2200), "sepang": (1999, 2026),
+}
+
+
+_F1_OFFICIAL_MAP_NAMES = {
+    "albert_park": "Albert_Park_Circuit", "bahrain": "Bahrain_Circuit",
+    "jeddah": "Jeddah_Circuit", "shanghai": "Shanghai_Circuit", "suzuka": "Suzuka_Circuit",
+    "miami": "Miami_Circuit", "imola": "Imola_Circuit", "monaco": "Monaco_Circuit",
+    "montreal": "Circuit_Gilles_Villeneuve", "barcelona": "Circuit_de_Barcelona_Catalunya",
+    "red_bull_ring": "Red_Bull_Ring", "silverstone": "Silverstone_Circuit",
+    "hungaroring": "Hungaroring", "spa": "Spa-Francorchamps", "zandvoort": "Zandvoort_Circuit",
+    "monza": "Monza_Circuit", "baku": "Baku_City_Circuit", "singapore": "Marina_Bay_Circuit",
+    "cota": "Circuit_of_The_Americas", "mexico_city": "Autodromo_Hermanos_Rodriguez",
+    "interlagos": "Interlagos_Circuit", "las_vegas": "Las_Vegas_Circuit",
+    "lusail": "Lusail_Circuit", "yas_marina": "Yas_Marina_Circuit",
+    "sepang": "Sepang_International_Circuit",
+    "istanbul": "Turkey_Circuit", "portimao": "Portugal_Circuit",
+    "mugello": "Tuscany_Circuit", "paul_ricard": "France_Circuit", "nurburgring": "Germany_Circuit",
+    "hockenheim": "Germany_Circuit_Hockenheim", "sochi": "Russia_Circuit",
+}
+
+_F1_OFFICIAL_MAP_PAGES = {
+    "istanbul": "https://www.formula1.com/en/racing/2021/turkey",
+    "portimao": "https://www.formula1.com/en/racing/2021/portugal",
+    "mugello": "https://www.formula1.com/en/racing/2020/tuscany",
+    "paul_ricard": "https://www.formula1.com/en/racing/2021/france",
+    "nurburgring": "https://www.formula1.com/en/racing/2020/germany",
+    "hockenheim": "https://www.formula1.com/en/racing/2019/germany",
+    "sochi": "https://www.formula1.com/en/racing/2021/russia",
+    "madrid": "https://www.formula1.com/en/racing/2026/spain",
+}
+
+# Bundled files are downloaded official Formula 1 WebP maps. Era bounds avoid
+# presenting a known historic layout as if it represented another season.
+_OFFICIAL_LOCAL_MAP_ERAS = {
+    "bahrain": (2004, 2200), "hockenheim": (2002, 2019), "istanbul": (2005, 2021),
+    "las_vegas": (2023, 2200), "madrid": (2026, 2200), "miami": (2022, 2200), "monaco": (2025, 2200),
+    "mugello": (2020, 2020), "nurburgring": (2020, 2020), "paul_ricard": (2018, 2022),
+    "portimao": (2020, 2021), "sochi": (2014, 2021),
+}
+
+
+@lru_cache(maxsize=1)
+def _official_map_verification() -> dict:
+    path = PROJECT_ROOT / "static" / "tracks" / "official" / "verification.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+def track_asset_for_event(circuit: str | None, season: int | None) -> dict:
+    """Resolve local verified map, official remote map, GPS geometry, or unavailable."""
+    asset = track_asset_for_circuit(circuit)
+    slug = str(asset.get("slug") or circuit_identity_key(circuit) or "")
+    map_name = _F1_OFFICIAL_MAP_NAMES.get(slug)
+    official_url = (
+        "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/common/f1/2026/track/2026trackmadringdetailed.webp"
+        if slug == "madrid" and int(season or 0) >= 2026 else
+        "https://media.formula1.com/image/upload/c_fit%2Ch_704/q_auto/v1740000001/content/dam/fom-website/2018-redesign-assets/Circuit%20maps%2016x9/"
+        f"{map_name}.webp"
+    ) if map_name or (slug == "madrid" and int(season or 0) >= 2026) else None
+    official_page = (
+        _F1_OFFICIAL_MAP_PAGES.get(slug) or f"https://www.formula1.com/en/information/{slug.replace('_', '-')}-grand-prix-circuit.2CaIdaOTCgQ3Yfnb37NmSS"
+        if official_url else None
+    )
+    local_map = None
+    era = _OFFICIAL_LOCAL_MAP_ERAS.get(slug)
+    try:
+        year = int(season)
+    except (TypeError, ValueError):
+        year = 0
+    local_path = PROJECT_ROOT / "static" / "tracks" / "official" / f"{slug}.webp"
+    if era and era[0] <= year <= era[1] and local_path.is_file():
+        local_map = f"/static/tracks/official/{slug}.webp"
+    verification = _official_map_verification().get(slug, {})
+    external_verified = bool(official_url and verification.get("status") == 200 and verification.get("url") == official_url)
+    if local_map:
+        return {**asset, "url": local_map, "available": True, "official_local_url": local_map,
+                "local_map_source": "Formula1.com download", "layout_version": f"official layout published for era {era[0]}–{era[1]}",
+                "status": "VERIFIED_LOCAL_OFFICIAL", "geometry_kind": "official Formula 1 circuit map",
+                "official_map_url": official_url, "official_map_source": "Formula1.com", "official_map_page": official_page}
+    # Existing SVGs are stylized sketches with no verified source geometry;
+    # retain their files for audit, but never present them as circuit maps.
+    if asset.get("available"):
+        asset = {**asset, "url": None, "available": False, "unverified_svg_path": asset.get("url")}
+    if external_verified and (not era or (era[0] <= year <= era[1])):
+        return {**asset, "url": None, "available": True, "status": "OFFICIAL_REFERENCE",
+                "geometry_kind": "official Formula 1 circuit map", "official_map_url": official_url,
+                "official_map_usable": True, "official_map_source": "Formula1.com", "official_map_page": official_page,
+                "reason": "Official F1 map image is loaded directly from Formula1.com."}
+    if official_url and era and not (era[0] <= year <= era[1]):
+        return {**asset, "url": None, "available": False, "official_map_url": official_url,
+                "official_map_usable": False,
+                "official_map_page": official_page, "status": "HISTORICAL_LAYOUT_UNVERIFIED",
+                "reason": f"No verified official layout is bundled for season {year}; available map era is {era[0]}–{era[1]}."}
+    legacy_era = _TRACK_ASSET_VALID_YEARS.get(str(asset.get("slug") or ""))
+    era_mismatch = bool(year and ((era and not (era[0] <= year <= era[1]))
+                                  or (legacy_era and not (legacy_era[0] <= year <= legacy_era[1]))))
+    return {**asset, "url": None, "available": False,
+            "status": "HISTORICAL_LAYOUT_UNVERIFIED" if era_mismatch else "UNAVAILABLE",
+            "official_map_url": official_url, "official_map_page": official_page,
+            "official_map_usable": False, "geometry_kind": None,
+            "reason": ("Season is outside the bundled map's documented layout era; unverified SVG sketches are not displayed."
+                       if era_mismatch else "No verified map or actual FastF1 GPS geometry is available for this circuit and season.")}
+
+
 def circuit_identity_key(circuit: str | None) -> str:
     normalized = re.sub(r"\s+", " ", str(circuit or "").strip().casefold())
     return TRACK_ASSET_ALIASES.get(normalized, normalized)
@@ -927,7 +1324,7 @@ def circuit_identity_key(circuit: str | None) -> str:
 
 @lru_cache(maxsize=128)
 def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | None) -> dict:
-    """Analyze only the six most recent completed circuit events before cutoff."""
+    """Analyze only the five most recent completed circuit events before cutoff."""
     from collections import Counter
 
     if not circuit or circuit.casefold() == "unknown":
@@ -945,7 +1342,7 @@ def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | 
             f"FROM events e WHERE LOWER(TRIM(e.circuit)) IN ({names_sql}) AND e.event_date<?" + exclusion + " "
             "AND (EXISTS (SELECT 1 FROM laps l WHERE l.event_id=e.event_id) "
             "OR EXISTS (SELECT 1 FROM circuit_history_laps h WHERE h.event_id=e.event_id)) "
-            "ORDER BY e.event_date DESC,e.season DESC,e.round DESC LIMIT 6",
+            "ORDER BY e.event_date DESC,e.season DESC,e.round DESC LIMIT 5",
             params,
         )]
         if not events:
@@ -1105,7 +1502,7 @@ def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | 
     years = [str(row["season"]) for row in event_summaries]
     coverage = {
         "race_count": len(events),
-        "races_requested": 6,
+        "races_requested": 5,
         "lap_count": int(coverage_row["lap_count"] or 0),
         "stint_count": int(coverage_row["stint_count"] or 0),
         "pit_transition_count": len(pit_laps),
@@ -1113,7 +1510,7 @@ def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | 
         "earliest_race_date": min((str(row["event_date"]) for row in events), default=None),
         "latest_race_date": max((str(row["event_date"]) for row in events), default=None),
         "race_years": years,
-        "message": f"Only {len(events)} circuit races available" if len(events) < 6 else "Six most recent completed circuit races",
+        "message": f"Only {len(events)} circuit races available" if len(events) < 5 else "Five most recent completed circuit races",
     }
     return {
         "circuit": circuit,
@@ -1139,7 +1536,7 @@ def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | 
 def _empty_circuit_analysis(circuit: str, before: str) -> dict:
     return {
         "circuit": circuit, "cutoff_date": before[:10], "event_ids_used": [], "races": [],
-        "coverage": {"race_count": 0, "races_requested": 6, "lap_count": 0, "stint_count": 0,
+        "coverage": {"race_count": 0, "races_requested": 5, "lap_count": 0, "stint_count": 0,
                      "pit_transition_count": 0, "tyre_observation_count": 0,
                      "earliest_race_date": None, "latest_race_date": None, "race_years": [],
                      "message": "Only 0 completed circuit races available"},
@@ -1153,7 +1550,7 @@ def _empty_circuit_analysis(circuit: str, before: str) -> dict:
 
 
 def circuit_analysis(circuit: str, *, before: str | None = None, exclude_event_id: str | None = None) -> dict:
-    """Cached six-race circuit analysis with strict event-date and target-event exclusion."""
+    """Cached five-race circuit analysis with strict event-date and target-event exclusion."""
     cutoff = str(before or app_today().isoformat())[:10]
     return _circuit_analysis_cached(str(circuit or "Unknown"), cutoff, str(exclude_event_id) if exclude_event_id else None)
 
@@ -1167,7 +1564,7 @@ def tyre_performance_for_circuit(circuit: str, *, before: str | None = None, exc
 
 
 def tyre_degradation_for_circuit(circuit: str, *, before: str | None = None, exclude_event_id: str | None = None) -> list[dict]:
-    """Return driver-race-normalized degradation from the selected six circuit events."""
+    """Return driver-race-normalized degradation from the selected five circuit events."""
     return circuit_analysis(circuit, before=before, exclude_event_id=exclude_event_id)["tyre_degradation"]
 
 

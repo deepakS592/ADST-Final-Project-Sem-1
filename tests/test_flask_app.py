@@ -42,29 +42,33 @@ def test_sync_status_api_exposes_incremental_sync_and_bundle_counts():
 
 def test_race_and_driver_api_uses_sqlite_records():
     client = app_module.app.test_client()
-    season = client.get("/api/seasons").json["seasons"][0]
+    season = 2025
     events = client.get(f"/api/events?season={season}").json["events"]
-    assert events
-    event = events[0]
+    event = next(row for row in events if row["driver_count"] > 0)
     drivers = client.get(f"/api/drivers?event_id={event['event_id']}").json["drivers"]
     assert drivers
     assert all(item["driver_code"] for item in drivers)
 
 
-def test_upcoming_driver_choices_are_labeled_unconfirmed_history():
+def test_upcoming_driver_choices_only_show_confirmed_season_lineup():
     client = app_module.app.test_client()
-    events = client.get("/api/events?season=2026").json["events"]
+    events = client.get("/api/events?season=2027").json["events"]
     upcoming = next(event for event in events if event["season_status"] == "upcoming")
     choices = client.get(f"/api/drivers?event_id={upcoming['event_id']}").json
-    assert choices["selection_type"] == "historical_candidates"
+    assert choices["selection_type"] == "season_roster"
     assert choices["confirmed"] is False
-    assert choices["drivers"]
-    assert all("unconfirmed" in item["entry_status"] for item in choices["drivers"])
+    assert choices["entries_available"] is False
+    assert choices["season_lineup_confirmed"] is True
+    assert len(choices["drivers"]) == 22
+    assert all(driver["event_entry_confirmed"] is False for driver in choices["drivers"])
+    assert all("event-specific entry not separately published" in driver["entry_status"] for driver in choices["drivers"])
+    confirmed_only = client.get(f"/api/drivers?event_id={upcoming['event_id']}&include_historical=1").json
+    assert confirmed_only["candidates"] == []
 
 
 def test_upcoming_event_cannot_be_backtested():
     client = app_module.app.test_client()
-    events = client.get("/api/events?season=2026").json["events"]
+    events = client.get("/api/events?season=2027").json["events"]
     upcoming = next(event for event in events if event["season_status"] == "upcoming")
     response = client.post("/api/backtest", json={"event_id": upcoming["event_id"], "driver": "VER"})
     assert response.status_code == 400
@@ -89,7 +93,7 @@ def test_nonparticipant_cannot_be_predicted(monkeypatch):
     monkeypatch.setattr(prediction_service, "_all_laps", lambda: __import__("pandas").DataFrame([{"event_id": "different-event", "Driver": "VER"}]))
     response = client.post("/api/predict", json={"event_id": event["event_id"], "driver": "VER", "fetch_weather": False})
     assert response.status_code == 400
-    assert "did not participate" in response.json["error"]
+    assert response.json["code"] == "DRIVER_NOT_CONFIRMED"
 
 
 def test_prediction_endpoint_returns_visualization_payload(monkeypatch):
@@ -107,17 +111,24 @@ def test_prediction_endpoint_returns_visualization_payload(monkeypatch):
     assert response.json["timeline"]
 
 
-def test_prediction_endpoint_locks_in_progress_and_completed_events(monkeypatch):
+def test_prediction_endpoint_locks_in_progress_and_completed_events_with_actual_laps(monkeypatch):
     import pytest
 
     client = app_module.app.test_client()
     monkeypatch.setattr(app_module, "get_event", lambda event_id: {"event_id": event_id})
     monkeypatch.setattr(app_module, "predict_strategy", lambda *args, **kwargs: pytest.fail("locked event reached predictor"))
+    class ActualLapConnection:
+        def __enter__(self): return self
+        def __exit__(self, *_args): return False
+        def execute(self, *_args): return self
+        def fetchone(self): return (1,)
     for state, message in (
         ("IN_PROGRESS", "RACE IN PROGRESS — PRE-RACE PREDICTION LOCKED"),
-        ("COMPLETED", "RACE COMPLETED — PRE-RACE MODE CLOSED"),
+        ("COMPLETED", "ACTUAL RACE DATA EXISTS — USE HISTORICAL STRATEGY VIEW"),
     ):
         monkeypatch.setattr(app_module, "event_prediction_state", lambda event, state=state: {"state": state})
+        if state == "COMPLETED":
+            monkeypatch.setattr(app_module, "connect", ActualLapConnection)
         response = client.post("/api/predict", json={"event_id": "locked-event", "driver": "VER"})
         assert response.status_code == 409
         assert response.json["error"] == message

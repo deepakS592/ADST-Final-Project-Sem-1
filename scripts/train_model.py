@@ -45,10 +45,32 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Train full-snapshot models or build a cutoff-safe event bundle offline.")
     parser.add_argument("--asof-event", help="Build pre-race models and historical features for a SQLite event_id.")
     parser.add_argument("--asof-upcoming", action="store_true", help="Build bundles for every current or upcoming event in SQLite.")
+    parser.add_argument("--asof-season", type=int, help="Build cutoff-safe bundles for every completed race in one season.")
+    parser.add_argument("--asof-all-completed", action="store_true", help="Build cutoff-safe bundles for all completed races in SQLite.")
     parser.add_argument("--cutoff", help="Override the conservative UTC cutoff (ISO date/time) for --asof-event.")
     args = parser.parse_args()
     ensure_project_directories()
-    if args.asof_event or args.asof_upcoming:
+    if args.asof_event or args.asof_upcoming or args.asof_season or args.asof_all_completed:
+        if args.asof_season or args.asof_all_completed:
+            from services.data_service import completed_events_for_season, seasons
+            years = [args.asof_season] if args.asof_season else seasons()
+            targets = [event for year in years for event in completed_events_for_season(year)]
+            if not targets:
+                raise RuntimeError("No completed events with source-backed dates are available for the requested season scope.")
+            from pre_race_analysis import build_prediction_bundle
+            built, failed = [], []
+            for index, event in enumerate(targets, start=1):
+                event_id = str(event["event_id"])
+                cutoff = f"{str(event.get('event_date') or '')[:10]}T00:00:00Z"
+                print(f"[{index}/{len(targets)}] Building {event.get('race')} ({event.get('season')})", flush=True)
+                try:
+                    version = prediction_data_version(cutoff)
+                    path = build_prediction_bundle(event, cutoff, data_version=version)
+                    built.append({"event_id": event_id, "cutoff_utc": cutoff, "artifact": str(path)})
+                except Exception as error:
+                    failed.append({"event_id": event_id, "race": event.get("race"), "reason": str(error)[:300]})
+            print(json.dumps({"built_count": len(built), "failed_count": len(failed), "built": built, "failed": failed}, indent=2))
+            return 0 if built else 1
         if args.asof_upcoming:
             with connect() as connection:
                 events = [dict(row) for row in connection.execute("SELECT * FROM events ORDER BY event_date, season, round")]

@@ -35,3 +35,19 @@ def test_failed_weather_lookup_is_cached_but_manual_refresh_retries(monkeypatch)
     assert first["cache_status"] == "failure"
     assert cached["cache_status"] == "recent failure cached"
     assert refreshed["cache_status"] == "failure"
+
+
+def test_historical_circuit_weather_is_used_as_a_labeled_fallback():
+    package = {
+        "forecast": {
+            "available": False,
+            "historical_fallback_available": True,
+            "historical_wet_fraction": 0.4,
+        }
+    }
+    result = weather_scenario_probabilities(package)
+    assert result["available"] is True
+    assert result["weights"]["DRY"] == 0.6
+    assert result["weights"]["DAMP"] == 0.2
+    assert result["weights"]["WET"] == 0.2
+    assert "not an event-date forecast" in result["source"]

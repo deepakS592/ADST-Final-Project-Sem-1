@@ -69,23 +69,23 @@ def race_database(tmp_path, monkeypatch):
     data_service.clear_circuit_analysis_cache()
 
 
-def test_circuit_history_selects_six_latest_strictly_before_cutoff(race_database):
+def test_circuit_history_selects_five_latest_strictly_before_cutoff(race_database):
     result = data_service.circuit_analysis("Sepang International Circuit", before="2016-04-10")
 
-    assert [race["season"] for race in result["races"]] == [2015, 2014, 2013, 2012, 2011, 2010]
-    assert result["coverage"]["race_count"] == 6
-    assert result["coverage"]["lap_count"] == 24
-    assert result["coverage"]["stint_count"] == 12
-    assert result["coverage"]["pit_transition_count"] == 6
-    assert result["coverage"]["tyre_observation_count"] == 24
+    assert [race["season"] for race in result["races"]] == [2015, 2014, 2013, 2012, 2011]
+    assert result["coverage"]["race_count"] == 5
+    assert result["coverage"]["lap_count"] == 20
+    assert result["coverage"]["stint_count"] == 10
+    assert result["coverage"]["pit_transition_count"] == 5
+    assert result["coverage"]["tyre_observation_count"] == 20
     assert result["coverage"]["latest_race_date"] == "2015-04-10"
 
 
-def test_explicit_target_event_exclusion_and_fewer_than_six_are_reported(race_database):
+def test_explicit_target_event_exclusion_and_fewer_than_five_are_reported(race_database):
     result = data_service.circuit_analysis(
         "Sepang", before="2018-01-01", exclude_event_id="sepang-2017",
     )
-    assert [race["season"] for race in result["races"]] == [2016, 2015, 2014, 2013, 2012, 2011]
+    assert [race["season"] for race in result["races"]] == [2016, 2015, 2014, 2013, 2012]
     assert "sepang-2017" not in result["event_ids_used"]
 
     with database.connect() as connection:
@@ -134,10 +134,10 @@ def test_auxiliary_history_supplies_laps_pits_and_observed_stop_strategies_witho
     data_service.clear_circuit_analysis_cache()
     result = data_service.circuit_analysis("Sepang", before="2026-10-04")
 
-    assert [race["season"] for race in result["races"]] == [2017, 2016, 2015, 2014, 2013, 2012]
-    assert result["coverage"]["lap_count"] == 18
-    assert result["coverage"]["stint_count"] == 18
-    assert result["coverage"]["pit_transition_count"] == 6
+    assert [race["season"] for race in result["races"]] == [2017, 2016, 2015, 2014, 2013]
+    assert result["coverage"]["lap_count"] == 15
+    assert result["coverage"]["stint_count"] == 15
+    assert result["coverage"]["pit_transition_count"] == 5
     assert result["coverage"]["tyre_observation_count"] == 0
     assert result["tyre_performance"] == []
     assert result["tyre_degradation"] == []
@@ -202,15 +202,21 @@ def test_future_season_without_event_laps_uses_available_circuit_history_and_loc
     context = client.get("/api/event-context/2027-sepang")
     assert context.status_code == 200
     assert context.json["race_status"] == "UPCOMING"
-    assert context.json["circuit_analysis"]["coverage"]["race_count"] == 6
-    assert context.json["track"]["url"] == "/static/tracks/sepang.svg"
+    assert context.json["circuit_analysis"]["coverage"]["race_count"] == 5
+    assert context.json["track"]["url"] is None
+    assert context.json["track"]["status"] == "HISTORICAL_LAYOUT_UNVERIFIED"
     assert context.json["analysis_availability"]["track_history"] is True
     assert context.json["driver_selection"]["confirmed"] is False
-    assert context.json["drivers"]
-    assert context.json["drivers"][0]["driver_number"] == "1"
+    assert context.json["driver_selection"]["type"] == "season_roster"
+    assert context.json["driver_selection"]["season_lineup_confirmed"] is True
+    assert context.json["driver_selection"]["confirmed"] is False
+    assert len(context.json["drivers"]) == 22
+    assert all(driver["event_entry_confirmed"] is False for driver in context.json["drivers"])
+    assert context.json["historical_candidates"] == []
+    assert context.json["driver_selection"]["confirmed"] is False
     with database.connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM laps WHERE event_id='2027-sepang'").fetchone()[0] == 0
-    assert client.get(context.json["track"]["url"]).status_code == 200
+    assert "outside the bundled map's documented layout era" in context.json["track"]["reason"]
 
 
 def test_track_analysis_is_present_in_main_page_before_driver_selection(race_database):
@@ -229,3 +235,62 @@ def test_unknown_event_season_filter_is_graceful(race_database):
     response = app.test_client().get("/api/events?season=2099&status=available")
     assert response.status_code == 200
     assert response.json["events"] == []
+
+
+def test_event_specific_tif1_geometry_api_and_honest_unavailable_state(race_database):
+    import numpy as np
+    import pandas as pd
+    from services.circuit_intelligence import store_event_layout
+    from app import create_app
+
+    client = create_app(initialize_data=False).test_client()
+    missing = client.get("/api/circuit-layout/sepang-2010")
+    assert missing.status_code == 404
+    assert missing.json["status"] == "UNAVAILABLE"
+    angles = np.linspace(0, 2 * np.pi, 60, endpoint=False)
+    telemetry = pd.DataFrame({"X": 1200 * np.cos(angles) + 2000, "Y": 800 * np.sin(angles) + 1500})
+    corners = pd.DataFrame([{"Number": 1, "Letter": "", "X": 3200, "Y": 1500}])
+    stored = store_event_layout("sepang-2010", telemetry, corners)
+    assert stored["status"] == "SESSION_TRACE_STORED"
+    response = client.get("/api/circuit-layout/sepang-2010")
+    assert response.status_code == 200
+    assert response.json["geometry"]["telemetry_samples"] == 60
+    assert len(response.json["turns"]) == 1
+    svg = client.get("/api/circuit-layout/sepang-2010/svg")
+    assert svg.status_code == 200
+    assert b"TIF1 post-session GPS track trace" in svg.data
+    assert "review upstream data terms" in response.json["license_note"]
+
+
+def test_calendar_metadata_imports_past_seasons_without_fabricating_lap_data(race_database, tmp_path, monkeypatch):
+    path = tmp_path / "all_year_calendar.csv"
+    monkeypatch.setattr(data_service, "CALENDAR_UPDATES_PATH", path)
+    pd = __import__("pandas")
+    pd.DataFrame([{
+        "Season": 1950, "Round": 1, "Race": "British Grand Prix",
+        "OfficialEventName": "British Grand Prix", "Circuit": "Silverstone",
+        "Country": "United Kingdom", "Location": "Silverstone",
+        "EventDate": "1950-05-13", "RaceLaps": 70,
+    }]).to_csv(path, index=False)
+
+    inserted = data_service.sync_calendar_metadata(refreshed_seasons=[1950])
+    assert inserted == 1
+    event = data_service.events_for_season(1950)[0]
+    assert event["race"] == "British Grand Prix"
+    assert event["event_status"] == "COMPLETED"
+    with database.connect() as connection:
+        assert connection.execute("SELECT COUNT(*) FROM laps WHERE event_id=?", (event["event_id"],)).fetchone()[0] == 0
+
+
+def test_fastf1_geometry_includes_derived_track_details():
+    import numpy as np
+    import pandas as pd
+    from services.circuit_intelligence import geometry_payload
+
+    angles = np.linspace(0, 2 * np.pi, 80, endpoint=False)
+    telemetry = pd.DataFrame({"X": 5000 * np.cos(angles), "Y": 3000 * np.sin(angles)})
+    corners = pd.DataFrame([{"Number": 1, "Letter": "", "X": 5000.0, "Y": 0.0}])
+    result = geometry_payload(telemetry, corners)
+    assert result["track_length_km"] > 0
+    assert result["turn_count"] == 1
+    assert result["telemetry_samples"] == 80
