@@ -10,18 +10,42 @@ from pathlib import Path
 
 def _order_tables(connection: sqlite3.Connection, tables: list[str]) -> list[str]:
     pending = set(tables)
+    all_tables = set(tables)
     ordered: list[str] = []
+
+    # These dependencies exist in PostgreSQL even if the source SQLite
+    # database does not declare the corresponding foreign keys.
+    target_parent_overrides = {
+        "event_aliases": {"events"},
+        "event_merge_archive": {"events"},
+    }
+
     while pending:
         ready = []
-        for table in pending:
-            parents = {str(row[2]) for row in connection.execute(f'PRAGMA foreign_key_list("{table}")') if str(row[2]) in pending}
-            if not parents or parents.issubset(set(ordered)):
+
+        for table in sorted(pending):
+            source_parents = {
+                str(row[2])
+                for row in connection.execute(
+                    f'PRAGMA foreign_key_list("{table}")'
+                )
+                if str(row[2]) in all_tables and str(row[2]) != table
+            }
+
+            target_parents = target_parent_overrides.get(table, set())
+            required_parents = (source_parents | target_parents) & all_tables
+
+            if required_parents.issubset(set(ordered)):
                 ready.append(table)
+
         if not ready:
-            # Existing schema cycles should not happen; fail instead of turning
-            # off target constraints and risking a partially trusted copy.
-            raise RuntimeError("SQLite table foreign-key dependencies contain a cycle.")
-        ordered.extend(sorted(ready)); pending.difference_update(ready)
+            raise RuntimeError(
+                "Table dependency cycle detected while preparing PostgreSQL export."
+            )
+
+        ordered.extend(ready)
+        pending.difference_update(ready)
+
     return ordered
 
 

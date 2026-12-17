@@ -188,7 +188,7 @@ CREATE TABLE IF NOT EXISTS event_data_versions (
 );
 
 -- Durable provider and synchronization history. These records are appendable
--- operational metadata; creating them never rewrites existing race data.
+-- operational metadata. Creating them never rewrites existing race data.
 CREATE TABLE IF NOT EXISTS ingestion_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     provider TEXT NOT NULL,

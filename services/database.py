@@ -99,15 +99,154 @@ class _PostgresConnection:
         cursor = self.raw.cursor()
         cursor.executemany(self._sql(query), seq)
         return _PgCursor(cursor)
+    @staticmethod
+    def _split_sql_statements(script: str) -> list[str]:
+        statements = []
+        buffer = []
+        single = False
+        double = False
+        line_comment = False
+        block_depth = 0
+        dollar_tag = None
+        i = 0
+
+        while i < len(script):
+            ch = script[i]
+            nxt = script[i + 1] if i + 1 < len(script) else ""
+
+            if line_comment:
+                buffer.append(ch)
+                if ch == "\n":
+                    line_comment = False
+                i += 1
+                continue
+
+            if block_depth:
+                if ch == "/" and nxt == "*":
+                    buffer.extend((ch, nxt))
+                    block_depth += 1
+                    i += 2
+                elif ch == "*" and nxt == "/":
+                    buffer.extend((ch, nxt))
+                    block_depth -= 1
+                    i += 2
+                else:
+                    buffer.append(ch)
+                    i += 1
+                continue
+
+            if dollar_tag is not None:
+                if script.startswith(dollar_tag, i):
+                    buffer.append(dollar_tag)
+                    i += len(dollar_tag)
+                    dollar_tag = None
+                else:
+                    buffer.append(ch)
+                    i += 1
+                continue
+
+            if single:
+                buffer.append(ch)
+                if ch == "'":
+                    if nxt == "'":
+                        buffer.append(nxt)
+                        i += 2
+                        continue
+                    single = False
+                i += 1
+                continue
+
+            if double:
+                buffer.append(ch)
+                if ch == '"':
+                    if nxt == '"':
+                        buffer.append(nxt)
+                        i += 2
+                        continue
+                    double = False
+                i += 1
+                continue
+
+            if ch == "-" and nxt == "-":
+                buffer.extend((ch, nxt))
+                line_comment = True
+                i += 2
+                continue
+
+            if ch == "/" and nxt == "*":
+                buffer.extend((ch, nxt))
+                block_depth = 1
+                i += 2
+                continue
+
+            if ch == "'":
+                buffer.append(ch)
+                single = True
+                i += 1
+                continue
+
+            if ch == '"':
+                buffer.append(ch)
+                double = True
+                i += 1
+                continue
+
+            if ch == "$":
+                import re
+                match = re.match(
+                    r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$",
+                    script[i:]
+                )
+                if match:
+                    dollar_tag = match.group(0)
+                    buffer.append(dollar_tag)
+                    i += len(dollar_tag)
+                    continue
+
+            if ch == ";":
+                statements.append("".join(buffer))
+                buffer = []
+                i += 1
+                continue
+
+            buffer.append(ch)
+            i += 1
+
+        if "".join(buffer).strip():
+            statements.append("".join(buffer))
+
+        return statements
+
     def executescript(self, script):
         cursor = self.raw.cursor()
-        for statement in script.split(";"):
+
+        for statement in self._split_sql_statements(script):
             statement = statement.strip()
-            if statement and not statement.upper().startswith("PRAGMA"):
-                statement = re.sub(r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT", "BIGSERIAL PRIMARY KEY", statement, flags=re.I)
-                statement = _postgres_identifiers(statement)
-                cursor.execute(statement)
+            if not statement:
+                continue
+
+            probe = re.sub(
+                r"\A(?:\s+|--[^\r\n]*(?:\r?\n|\Z)|/\*.*?\*/)*",
+                "",
+                statement,
+                flags=re.S
+            )
+
+            if not probe or probe.upper().startswith("PRAGMA"):
+                continue
+
+            statement = re.sub(
+                r"INTEGER\s+PRIMARY\s+KEY\s+AUTOINCREMENT",
+                "BIGSERIAL PRIMARY KEY",
+                statement,
+                flags=re.I
+            )
+
+            statement = _postgres_identifiers(statement)
+            cursor.execute(statement)
+
         return _PgCursor(cursor)
+
     def rollback(self): self.raw.rollback()
     def commit(self): self.raw.commit()
     def close(self): self.raw.close()
