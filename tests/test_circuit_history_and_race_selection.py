@@ -169,9 +169,11 @@ def test_imported_calendar_metadata_adds_future_season_without_entrants(race_dat
 
     client = FakeClient()
     result = calendar_import.update_calendar([2027], client=client)
-    assert result["upcoming_events_added_to_database"] == 1
+    # Round 1 already has canonical identity and metadata; refresh updates it in place.
+    assert result["upcoming_events_added_to_database"] == 0
     assert 2027 in data_service.seasons()
     event = data_service.events_for_season(2027)[0]
+    assert event["event_id"] == "2027-sepang"
     assert event["event_status"] == "UPCOMING"
     with database.connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM laps WHERE event_id=?", (event["event_id"],)).fetchone()[0] == 0

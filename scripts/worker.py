@@ -11,6 +11,18 @@ from services.database import initialize_schema
 from services.ingestion.ledger import claim_sync_job, finish_sync_job
 
 
+def _inner_sync_payload(stdout: str) -> dict | None:
+    """Find the sync-all JSON summary, allowing harmless log lines around it."""
+    for line in reversed((stdout or "").splitlines()):
+        try:
+            value = json.loads(line)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if isinstance(value, dict) and isinstance(value.get("status"), str):
+            return value
+    return None
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run one idempotent scheduled F1 data or evaluation job.")
     parser.add_argument("job", choices=("sync", "backfill", "weather", "circuit", "evaluate", "train"))
@@ -37,12 +49,30 @@ def main() -> int:
     }
     try:
         completed = subprocess.run([sys.executable, *commands[args.job]], check=False, capture_output=True, text=True)
-        status = "SUCCEEDED" if completed.returncode == 0 else "FAILED"
+        inner = _inner_sync_payload(completed.stdout) if args.job == "sync" else None
+        if completed.returncode != 0:
+            status = "FAILED"
+        elif args.job == "sync":
+            # sync-all deliberately returns zero for PARTIAL. Its explicit summary
+            # is authoritative; missing or unrecognized status cannot imply success.
+            status = {"succeeded": "SUCCEEDED", "partial": "PARTIAL", "failed": "FAILED"}.get(
+                str((inner or {}).get("status") or "").casefold(), "PARTIAL"
+            )
+        else:
+            status = "SUCCEEDED"
         result = {"command": commands[args.job], "returncode": completed.returncode,
                   "stdout_tail": completed.stdout[-3000:], "stderr_tail": completed.stderr[-3000:]}
-        finish_sync_job(key, status=status, result=result, error=None if status == "SUCCEEDED" else "Scheduled command returned a failure.")
+        if inner is not None:
+            result["inner_sync"] = inner
+        detail = None
+        if status == "FAILED":
+            detail = (completed.stderr or completed.stdout or "Scheduled command returned a failure.")[-3000:]
+        elif status == "PARTIAL":
+            detail = str((inner or {}).get("error") or (inner or {}).get("reason") or
+                         "Inner synchronization reported partial completion or omitted its status summary.")
+        finish_sync_job(key, status=status, result=result, error=detail)
         print(json.dumps({"job_key": key, "status": status, **result}, indent=2, ensure_ascii=False))
-        return completed.returncode
+        return 1 if status == "FAILED" else 0
     except Exception as error:
         finish_sync_job(key, status="FAILED", error=error)
         print(json.dumps({"job_key": key, "status": "FAILED", "error": str(error)[:300]}))

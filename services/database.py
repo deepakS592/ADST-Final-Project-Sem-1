@@ -68,6 +68,8 @@ class _PostgresConnection:
     """Minimal DB-API compatibility for the project's existing qmark SQL."""
     def __init__(self, raw): self.raw = raw
     def __enter__(self): return self
+    def commit(self): self.raw.execute("COMMIT")
+    def close(self): self.raw.close()
     def __exit__(self, exc_type, exc, _tb):
         try:
             self.raw.execute("ROLLBACK" if exc_type else "COMMIT")

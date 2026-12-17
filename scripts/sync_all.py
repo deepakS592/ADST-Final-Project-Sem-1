@@ -49,7 +49,7 @@ def main() -> int:
         except Exception:
             pass
         finish_sync_job(job_key, status="FAILED", error=error)
-        print(json.dumps({"job_key": job_key, "status": "FAILED", "error": "Synchronization failed. Inspect the ingestion ledger for a safe error summary."}))
+        print(json.dumps({"job_key": job_key, "status": "FAILED", "error": str(error)[:1000]}))
         return 1
 
 

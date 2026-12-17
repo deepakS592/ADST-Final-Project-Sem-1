@@ -321,21 +321,9 @@ def sync_calendar_metadata(connection=None, *, refreshed_seasons: list[int] | No
     context = connect() if own_connection else None
     conn = context if own_connection else connection
     inserted = 0
+    savepoint = "calendar_metadata_sync"
     try:
-        seasons = sorted({int(year) for year in (refreshed_seasons or [])})
-        if seasons:
-            placeholders = ",".join("?" for _ in seasons)
-            conn.execute(
-                f"DELETE FROM events WHERE season IN ({placeholders}) "
-                "AND LOWER(season_status) IN ('upcoming','current/scheduled','calendar-only') "
-                "AND NOT EXISTS (SELECT 1 FROM laps WHERE laps.event_id=events.event_id) "
-                "AND NOT EXISTS (SELECT 1 FROM event_drivers WHERE event_drivers.event_id=events.event_id) "
-                "AND NOT EXISTS (SELECT 1 FROM weather_observations WHERE weather_observations.event_id=events.event_id) "
-                "AND NOT EXISTS (SELECT 1 FROM weather_snapshots WHERE weather_snapshots.event_id=events.event_id) "
-                "AND NOT EXISTS (SELECT 1 FROM circuit_history_laps WHERE circuit_history_laps.event_id=events.event_id) "
-                "AND NOT EXISTS (SELECT 1 FROM circuit_history_pit_stops WHERE circuit_history_pit_stops.event_id=events.event_id)",
-                seasons,
-            )
+        conn.execute(f"SAVEPOINT {savepoint}")
         for row in calendar.to_dict(orient="records"):
             try:
                 season, round_number = int(row["Season"]), int(row["Round"])
@@ -347,10 +335,13 @@ def sync_calendar_metadata(connection=None, *, refreshed_seasons: list[int] | No
             if not race:
                 continue
             existing = conn.execute(
-                "SELECT event_id FROM events WHERE season=? AND round=? AND event_date=? AND LOWER(TRIM(circuit))=LOWER(TRIM(?)) ORDER BY event_id LIMIT 1",
-                (season, round_number, event_date, str(row.get("Circuit") or "Unknown")),
+                "SELECT event_id,race_laps,race_laps_source,race_laps_sample_size,"
+                "race_laps_confidence,race_laps_uncertainty FROM events "
+                "WHERE season=? AND round=? ORDER BY event_id LIMIT 1",
+                (season, round_number),
             ).fetchone()
             event_id = str(existing[0]) if existing else _event_id(season, round_number, race)
+            previous = dict(existing) if existing is not None else {}
             race_laps = pd.to_numeric(pd.Series([row.get("RaceLaps")]), errors="coerce").iloc[0]
             distance_source = str(row.get("RaceLapsSource") or "").strip()
             sample_size = pd.to_numeric(pd.Series([row.get("RaceLapsSampleSize")]), errors="coerce").iloc[0]
@@ -364,7 +355,19 @@ def sync_calendar_metadata(connection=None, *, refreshed_seasons: list[int] | No
                     uncertainty = json.dumps(json.loads(uncertainty))
                 except (TypeError, json.JSONDecodeError):
                     uncertainty = None
-            if pd.isna(race_laps) or race_laps <= 0:
+            incoming_distance_verified = pd.notna(race_laps) and race_laps > 0 and bool(distance_source) and any(
+                token in distance_source.casefold() for token in ("official", "observed race timing", "fia")
+            )
+            existing_distance = pd.to_numeric(pd.Series([previous.get("race_laps")]), errors="coerce").iloc[0]
+            existing_distance_known = pd.notna(existing_distance) and existing_distance > 0
+            if existing_distance_known and not incoming_distance_verified:
+                # Unverified calendar values and estimates never replace reliable stored provenance.
+                race_laps = existing_distance
+                distance_source = str(previous.get("race_laps_source") or "")
+                sample_size = int(previous.get("race_laps_sample_size") or 0)
+                distance_confidence = previous.get("race_laps_confidence")
+                uncertainty = previous.get("race_laps_uncertainty")
+            elif pd.isna(race_laps) or race_laps <= 0:
                 estimate = race_distance_context({
                     "event_id": event_id, "race": race, "circuit": row.get("Circuit"),
                     "event_date": event_date, "race_laps": None,
@@ -376,28 +379,62 @@ def sync_calendar_metadata(connection=None, *, refreshed_seasons: list[int] | No
                 uncertainty = json.dumps(estimate["race_distance_uncertainty"]) if estimate["race_distance_uncertainty"] else None
             elif distance_source:
                 distance_confidence = "MEDIUM" if any(token in distance_source.casefold() for token in ("estimate", "median", "historical")) else "HIGH"
-            cursor = conn.execute(
-                "INSERT OR IGNORE INTO events(event_id,season,round,race,event_name,official_event_name,circuit,country,location,event_date,race_laps,race_laps_source,race_laps_sample_size,race_laps_confidence,race_laps_uncertainty,season_status) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (event_id, season, round_number, race, race,
-                 str(row.get("OfficialEventName") or race), str(row.get("Circuit") or "Unknown"),
-                 str(row.get("Country") or "Unknown"), str(row.get("Location") or row.get("Circuit") or "Unknown"),
-                 event_date, int(race_laps) if pd.notna(race_laps) and race_laps > 0 else None,
-                 distance_source or ("calendar metadata; provenance unspecified" if pd.notna(race_laps) else None),
-                 sample_size, distance_confidence, uncertainty,
-                 "upcoming" if race_day > app_today() else "current/scheduled" if race_day == app_today() else "calendar-only"),
+            official_name = str(row.get("OfficialEventName") or "").strip() or race
+            circuit = str(row.get("Circuit") or "").strip() or (previous.get("circuit") or "Unknown")
+            country = str(row.get("Country") or "").strip() or (previous.get("country") or "Unknown")
+            location = str(row.get("Location") or "").strip() or (previous.get("location") or circuit)
+            season_status = "upcoming" if race_day > app_today() else "current/scheduled" if race_day == app_today() else "calendar-only"
+            distance = int(race_laps) if pd.notna(race_laps) and race_laps > 0 else None
+            if existing is None:
+                conn.execute(
+                    "INSERT INTO events(event_id,season,round,race,event_name,official_event_name,circuit,country,location,event_date,race_laps,race_laps_source,race_laps_sample_size,race_laps_confidence,race_laps_uncertainty,season_status) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (event_id, season, round_number, race, race, official_name, circuit, country, location,
+                     event_date, distance,
+                     distance_source or ("calendar metadata; provenance unspecified" if distance else None),
+                     sample_size, distance_confidence, uncertainty, season_status),
+                )
+                inserted += 1
+            else:
+                conn.execute(
+                    "UPDATE events SET race=?,event_name=?,official_event_name=?,circuit=?,country=?,location=?,event_date=?,"
+                    "race_laps=?,race_laps_source=?,race_laps_sample_size=?,race_laps_confidence=?,race_laps_uncertainty=?,season_status=? "
+                    "WHERE event_id=?",
+                    (race, race, official_name, circuit, country, location, event_date,
+                     distance if distance is not None else previous.get("race_laps"),
+                     distance_source or previous.get("race_laps_source") or ("calendar metadata; provenance unspecified" if distance else None),
+                     sample_size if distance is not None else previous.get("race_laps_sample_size"),
+                     distance_confidence if distance is not None else previous.get("race_laps_confidence"),
+                     uncertainty if distance is not None else previous.get("race_laps_uncertainty"),
+                     season_status, event_id),
+                )
+            provider = str(row.get("CalendarSource") or "calendar")
+            aliases = (
+                (provider, race),
+                (provider, official_name),
+                ("Jolpica F1 race calendar", race),
+                ("Jolpica F1 race calendar", official_name),
+                ("FastF1 event schedule", race),
+                ("FastF1 event schedule", official_name),
             )
-            inserted += int(cursor.rowcount > 0)
-            for alias in (race, str(row.get("OfficialEventName") or "").strip()):
+            for alias_provider, alias in aliases:
                 if alias:
                     conn.execute(
                         "INSERT INTO event_aliases(event_id,provider,provider_event_id,alias,event_type,source) "
                         "VALUES(?,?,?,?,?,?) ON CONFLICT(event_id,provider,alias,event_type) DO NOTHING",
-                        (event_id, str(row.get("CalendarSource") or "calendar"), f"{season}:{round_number}",
-                         alias, "GRAND_PRIX", str(row.get("SourceURL") or "calendar")),
+                        (event_id, alias_provider, f"{season}:{round_number}", alias, "GRAND_PRIX",
+                         str(row.get("SourceURL") or alias_provider)),
                     )
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
         if own_connection:
             conn.commit()
+    except Exception:
+        try:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        except Exception:
+            pass
+        raise
     finally:
         if own_connection:
             conn.close()
