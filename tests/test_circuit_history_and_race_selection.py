@@ -81,6 +81,19 @@ def test_circuit_history_selects_five_latest_strictly_before_cutoff(race_databas
     assert result["coverage"]["latest_race_date"] == "2015-04-10"
 
 
+def test_circuit_analysis_returns_rounded_tyre_performance_from_sqlite(race_database):
+    result = data_service.circuit_analysis("Sepang International Circuit", before="2016-04-10")
+
+    performance = {row["compound"]: row for row in result["tyre_performance"]}
+    assert set(performance) == {"SOFT", "MEDIUM"}
+    assert performance["SOFT"] == {
+        "compound": "SOFT", "mean_tyre_age": 1.5, "mean_lap_time": 93.513,
+        "best_lap_time": 93.011, "sample_laps": 10, "event_count": 5,
+    }
+    assert performance["MEDIUM"]["mean_tyre_age"] == 1.5
+    assert performance["MEDIUM"]["sample_laps"] == 10
+
+
 def test_explicit_target_event_exclusion_and_fewer_than_five_are_reported(race_database):
     result = data_service.circuit_analysis(
         "Sepang", before="2018-01-01", exclude_event_id="sepang-2017",
@@ -205,6 +218,7 @@ def test_future_season_without_event_laps_uses_available_circuit_history_and_loc
     assert context.status_code == 200
     assert context.json["race_status"] == "UPCOMING"
     assert context.json["circuit_analysis"]["coverage"]["race_count"] == 5
+    assert context.json["circuit_analysis"]["tyre_performance"]
     assert context.json["track"]["url"] is None
     assert context.json["track"]["status"] == "HISTORICAL_LAYOUT_UNVERIFIED"
     assert context.json["analysis_availability"]["track_history"] is True

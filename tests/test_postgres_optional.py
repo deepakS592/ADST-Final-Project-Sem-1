@@ -34,3 +34,16 @@ def test_postgres_schema_connection_row_compatibility_and_rollback(monkeypatch):
     finally:
         with database.connect() as connection:
             connection.execute(f'DROP TABLE IF EXISTS "{table}"')
+
+
+def test_postgres_rounds_floating_point_averages_after_numeric_cast(monkeypatch):
+    monkeypatch.setattr(database, "DATABASE_URL", POSTGRES_URL)
+    with database.connect() as connection:
+        row = connection.execute(
+            "SELECT ROUND(CAST(AVG(metric_value) AS NUMERIC),2) rounded "
+            "FROM (SELECT CAST(? AS DOUBLE PRECISION) metric_value "
+            "UNION ALL SELECT CAST(? AS DOUBLE PRECISION)) samples",
+            (1.235, 1.235),
+        ).fetchone()
+
+    assert float(row["rounded"]) == 1.24

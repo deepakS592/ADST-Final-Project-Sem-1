@@ -1388,8 +1388,9 @@ def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | 
         marks = ",".join("?" for _ in ids)
         scoped_params = tuple(ids)
         performance = [dict(row) for row in connection.execute(
-            "SELECT l.compound,ROUND(AVG(l.tyre_life),2) mean_tyre_age,"
-            "ROUND(AVG(l.lap_time),3) mean_lap_time,ROUND(MIN(l.lap_time),3) best_lap_time,"
+            "SELECT l.compound,ROUND(CAST(AVG(l.tyre_life) AS NUMERIC),2) mean_tyre_age,"
+            "ROUND(CAST(AVG(l.lap_time) AS NUMERIC),3) mean_lap_time,"
+            "ROUND(CAST(MIN(l.lap_time) AS NUMERIC),3) best_lap_time,"
             "COUNT(*) sample_laps,COUNT(DISTINCT l.event_id) event_count FROM ("
             "SELECT event_id,UPPER(Compound) compound,TyreLife tyre_life,LapTime lap_time FROM laps "
             "UNION ALL SELECT event_id,UPPER(compound),tyre_life,lap_time FROM circuit_history_laps) l "
@@ -1397,6 +1398,10 @@ def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | 
             "AND l.compound IN ('SOFT','MEDIUM','HARD','INTERMEDIATE','WET') "
             "GROUP BY l.compound ORDER BY sample_laps DESC", scoped_params,
         )]
+        for row in performance:
+            for column in ("mean_tyre_age", "mean_lap_time", "best_lap_time"):
+                if row[column] is not None:
+                    row[column] = float(row[column])
         degradation = [dict(row) for row in connection.execute(
             "WITH source_laps AS (SELECT event_id,Driver driver,UPPER(Compound) compound,TyreLife tyre_life,LapTime lap_time FROM laps "
             "UNION ALL SELECT event_id,driver,UPPER(compound),tyre_life,lap_time FROM circuit_history_laps), "
@@ -1404,11 +1409,14 @@ def _circuit_analysis_cached(circuit: str, before: str, exclude_event_id: str | 
             "l.lap_time-AVG(l.lap_time) OVER (PARTITION BY l.event_id,l.driver) delta_seconds "
             f"FROM source_laps l WHERE l.event_id IN ({marks}) AND l.lap_time>0 AND l.tyre_life IS NOT NULL "
             "AND l.compound IN ('SOFT','MEDIUM','HARD','INTERMEDIATE','WET')) "
-            "SELECT compound,tyre_age,ROUND(AVG(delta_seconds),4) delta_seconds,COUNT(*) sample_laps,"
+            "SELECT compound,tyre_age,ROUND(CAST(AVG(delta_seconds) AS NUMERIC),4) delta_seconds,COUNT(*) sample_laps,"
             "COUNT(DISTINCT event_id) event_count FROM normalized WHERE tyre_age>0 "
             "GROUP BY compound,tyre_age HAVING COUNT(*)>=4 ORDER BY compound,tyre_age",
             scoped_params,
         )]
+        for row in degradation:
+            if row["delta_seconds"] is not None:
+                row["delta_seconds"] = float(row["delta_seconds"])
         pit_rows = [dict(row) for row in connection.execute(
             "SELECT p.pit_lap,p.race_laps,p.driver,p.previous_tyre,p.new_tyre,e.event_id "
             "FROM pit_transitions p JOIN events e ON e.season=p.season AND e.round=p.round AND e.race=p.race "
