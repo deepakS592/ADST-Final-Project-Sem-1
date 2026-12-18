@@ -20,3 +20,4 @@ The coverage matrix contains schedule, source-backed entries, lap records, pit-s
 The importer stores available Jolpica race results, qualifying, driver and constructor identities, season affiliation and event participants, lap time observations, and pit stops in separate normalized tables. The importer leaves absent values NULL and does not fabricate tyre compound/age, weather, telemetry, official entries, or qualifying sessions. Historical Jolpica lap and pit-stop coverage varies by year and event; no full archive has been downloaded by this change. The API documentation lists supported endpoint families and shared offset pagination: https://github.com/jolpica/jolpica-f1/blob/main/docs/README.md.
 
 Use `python -m scripts.backfill_historical --coverage` after imports for populated counts by season and field. Coverage reports describe local database state, not provider completeness.
+

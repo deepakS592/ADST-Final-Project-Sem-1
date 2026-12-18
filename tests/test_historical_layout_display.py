@@ -107,3 +107,4 @@ def test_event_without_any_stored_or_historical_gps_layout_reports_no_layout():
     response = client.get(f"/api/event-context/{candidate['event_id']}")
     assert response.status_code == 200
     assert response.get_json()["track"]["layout"] is None
+

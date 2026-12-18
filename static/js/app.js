@@ -1540,3 +1540,4 @@ setInterval(() => {
   const status = String(state.event?.event_status || '').toUpperCase();
   if (state.event?.event_id && ['UPCOMING', 'CURRENT'].includes(status)) loadWeather(false);
 }, 15 * 60 * 1000);
+
